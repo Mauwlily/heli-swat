@@ -13,6 +13,11 @@ export interface WreckCollisionHit {
   point: THREE.Vector3;
 }
 
+export interface MovementResolution {
+  grounded: boolean;
+  surface: 'asphalt' | 'metal';
+}
+
 const SKY_VERT = `
   varying vec3 vWorldDir;
   void main() {
@@ -70,9 +75,10 @@ const SKY_FRAG = `
     col = mix(groundTint, col, smoothstep(-0.18, 0.02, h));
 
     // Low golden sunset sun + Mie atmospheric corona (kept crisp under bloom)
-    float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-    col += vec3(0.85, 0.38, 0.14) * pow(sunDot, 7.0) * 0.32;
-    col += vec3(0.95, 0.62, 0.30) * pow(sunDot, 64.0) * 0.48;
+    float sunDot = clamp(dot(dir, normalize(uSunDir)), 0.0, 1.0);
+    float sunDotSafe = max(sunDot, 1e-4);
+    col += vec3(0.85, 0.38, 0.14) * pow(sunDotSafe, 7.0) * 0.32;
+    col += vec3(0.95, 0.62, 0.30) * pow(sunDotSafe, 64.0) * 0.48;
     float sunDisc = smoothstep(0.9974, 0.9990, sunDot);
     col = mix(col, vec3(1.18, 0.90, 0.58), sunDisc);
 
@@ -85,8 +91,8 @@ const SKY_FRAG = `
       density *= smoothstep(0.015, 0.12, h) * (1.0 - smoothstep(0.55, 0.94, h));
 
       vec3 cloudShadow = vec3(0.13, 0.08, 0.20);
-      vec3 cloudLit = vec3(0.95, 0.48, 0.22) + vec3(0.32, 0.15, 0.05) * pow(sunDot, 2.5);
-      vec3 cloudCol = mix(cloudShadow, cloudLit, smoothstep(0.34, 0.78, c2 * 0.55 + pow(sunDot, 1.8) * 0.52));
+      vec3 cloudLit = vec3(0.95, 0.48, 0.22) + vec3(0.32, 0.15, 0.05) * pow(sunDotSafe, 2.5);
+      vec3 cloudCol = mix(cloudShadow, cloudLit, smoothstep(0.34, 0.78, c2 * 0.55 + pow(sunDotSafe, 1.8) * 0.52));
       col = mix(col, cloudCol, density * 0.82);
     }
 
@@ -137,11 +143,14 @@ const WATER_FRAG = `
     float hZ = waveHeight(p + vec2(0.0, eps));
     vec3 N = normalize(vec3((hC - hX) * 0.32, 1.0, (hC - hZ) * 0.32));
 
-    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 toCam = cameraPosition - vWorldPos;
+    float camLen = length(toCam);
+    vec3 V = camLen > 1e-5 ? toCam / camLen : vec3(0.0, 1.0, 0.0);
     vec3 L = normalize(uSunDir);
     vec3 R = reflect(-V, N);
 
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.6);
+    float ndotv = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = pow(max(1.0 - ndotv, 1e-4), 3.6);
     vec3 deepWater = vec3(0.04, 0.08, 0.14);
     vec3 reflHorizon = vec3(0.76, 0.38, 0.24);
     vec3 reflSky = vec3(0.18, 0.21, 0.36);
@@ -150,19 +159,22 @@ const WATER_FRAG = `
     vec3 col = mix(deepWater, skyRefl, clamp(fresnel * 0.92 + 0.12, 0.0, 0.92));
 
     // Glittering golden sun path across water ripples
-    float spec = pow(max(dot(R, L), 0.0), 72.0);
-    float broadSpec = pow(max(dot(R, L), 0.0), 10.0);
+    float rdotl = max(clamp(dot(R, L), 0.0, 1.0), 1e-4);
+    float spec = pow(rdotl, 72.0);
+    float broadSpec = pow(rdotl, 10.0);
     col += vec3(1.15, 0.74, 0.36) * spec * 1.35;
     col += vec3(0.85, 0.42, 0.20) * broadSpec * 0.28;
 
     // Subtle shoreline foam near dock coping edge (z ~ -66, |x| < 68)
-    float nearNorth = exp(-pow((vWorldPos.z + 67.2) * 0.28, 2.0)) * step(abs(vWorldPos.x), 71.0);
+    float dNorth = (vWorldPos.z + 67.2) * 0.28;
+    float nearNorth = exp(-(dNorth * dNorth)) * step(abs(vWorldPos.x), 71.0);
     float foamNoise = 0.5 + 0.5 * sin(vWorldPos.x * 0.6 + uTime * 2.2 + hC * 3.0);
     col = mix(col, vec3(0.62, 0.58, 0.56), nearNorth * foamNoise * 0.36);
 
     // Atmospheric distance fog blend toward sunset haze
     float dist = length(vWorldPos.xz - cameraPosition.xz);
-    float fogF = 1.0 - exp(-pow(dist * 0.0033, 2.0));
+    float fogArg = dist * 0.0033;
+    float fogF = 1.0 - exp(-(fogArg * fogArg));
     col = mix(col, vec3(0.29, 0.16, 0.22), clamp(fogF, 0.0, 0.92));
 
     gl_FragColor = vec4(col, 1.0);
@@ -1102,8 +1114,9 @@ export class DockyardWorld {
     vel: THREE.Vector3,
     radius: number,
     height: number
-  ): boolean {
+  ): MovementResolution {
     let grounded = false;
+    let surface: 'asphalt' | 'metal' = 'asphalt';
 
     pos.x = THREE.MathUtils.clamp(pos.x, -61.5, 61.5);
     pos.z = THREE.MathUtils.clamp(pos.z, -61.5, 61.5);
@@ -1129,6 +1142,7 @@ export class DockyardWorld {
         pos.y = box.maxY;
         vel.y = Math.max(0, vel.y);
         grounded = true;
+        if (box.maxY > 1.8) surface = 'metal';
         continue;
       }
 
@@ -1167,6 +1181,7 @@ export class DockyardWorld {
           pos.y = box.maxY;
           vel.y = 0;
           grounded = true;
+          if (box.maxY > 1.8) surface = 'metal';
         }
       }
     }
@@ -1187,6 +1202,7 @@ export class DockyardWorld {
           pos.y = surfaceY;
           vel.y = 0;
           grounded = true;
+          surface = 'metal';
         }
       }
     }
@@ -1195,9 +1211,10 @@ export class DockyardWorld {
       pos.y = 0;
       vel.y = 0;
       grounded = true;
+      surface = 'asphalt';
     }
 
-    return grounded;
+    return { grounded, surface };
   }
 
   public hasLineOfSight(origin: THREE.Vector3, target: THREE.Vector3): boolean {

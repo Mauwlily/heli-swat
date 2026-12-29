@@ -106,6 +106,46 @@ export interface Vec3Like {
   z: number;
 }
 
+export type SwatTier = 'graze' | 'knockout' | 'overdrive';
+
+export const CRANE_KNOCKOUT_CHARGE = 0.5;
+export const CRANE_OVERDRIVE_CHARGE = 0.9;
+export const CRANE_KNOCKOUT_SPEED_MS = 46;
+export const CRANE_OVERDRIVE_SPEED_MS = 84;
+
+export interface CraneSwatRelease {
+  tier: SwatTier;
+  angularSpeed: number;
+}
+
+/**
+ * Maps Hydraulic Overdrive charge (0..1) into a crisp 3-tier angular velocity curve:
+ * - < 50%: Undercharged graze (spark shower & stagger, cannot knockout)
+ * - 50–89%: Home-run Knockout Swat (reliably exceeds knockoutSpeedMs across wonky orbit)
+ * - 90–100%: Mega Overdrive Swat (maximum whip speed & amplified destruction)
+ */
+export function computeCraneSwatRelease(charge01: number): CraneSwatRelease {
+  const c = Math.max(0, Math.min(1, charge01));
+  if (c < CRANE_KNOCKOUT_CHARGE) {
+    return {
+      tier: 'graze',
+      angularSpeed: 0.95 + c * 1.3,
+    };
+  }
+  if (c < CRANE_OVERDRIVE_CHARGE) {
+    const t = (c - CRANE_KNOCKOUT_CHARGE) / (CRANE_OVERDRIVE_CHARGE - CRANE_KNOCKOUT_CHARGE);
+    return {
+      tier: 'knockout',
+      angularSpeed: 3.05 + t * 1.05,
+    };
+  }
+  const t = (c - CRANE_OVERDRIVE_CHARGE) / (1 - CRANE_OVERDRIVE_CHARGE);
+  return {
+    tier: 'overdrive',
+    angularSpeed: 4.65 + t * 0.65,
+  };
+}
+
 export interface BoomSweepParams {
   pivot: Vec3Like;
   rMin: number;
@@ -117,11 +157,13 @@ export interface BoomSweepParams {
   targetCenter: Vec3Like;
   targetRadius: number;
   knockoutSpeedMs?: number;
+  overdriveSpeedMs?: number;
 }
 
 export interface BoomSweepHit {
   hit: boolean;
   isKnockout: boolean;
+  isOverdrive: boolean;
   contactPoint: Vec3Like;
   impulseDir: Vec3Like;
   impactSpeedMs: number;
@@ -150,6 +192,7 @@ export function checkSweptBoomHit(params: BoomSweepParams): BoomSweepHit | null 
     targetCenter,
     targetRadius,
     knockoutSpeedMs = 20,
+    overdriveSpeedMs = CRANE_OVERDRIVE_SPEED_MS,
   } = params;
 
   const combinedRadius = boomRadius + targetRadius;
@@ -199,10 +242,12 @@ export function checkSweptBoomHit(params: BoomSweepParams): BoomSweepHit | null 
 
       const impactSpeedMs = Math.abs(angularVelocity) * Math.max(clampedR, 10);
       const impactSpeedKmh = impactSpeedMs * 3.6;
+      const isKnockout = impactSpeedMs >= knockoutSpeedMs;
 
       return {
         hit: true,
-        isKnockout: impactSpeedMs >= knockoutSpeedMs,
+        isKnockout,
+        isOverdrive: isKnockout && impactSpeedMs >= overdriveSpeedMs,
         contactPoint: { x: cx, y: cy, z: cz },
         impulseDir: { x: impX, y: impY, z: impZ },
         impactSpeedMs,

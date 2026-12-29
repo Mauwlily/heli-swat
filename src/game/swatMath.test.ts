@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { BossProgression, checkSweptBoomHit } from './swatMath';
+import {
+  BossProgression,
+  CRANE_KNOCKOUT_SPEED_MS,
+  CRANE_OVERDRIVE_SPEED_MS,
+  checkSweptBoomHit,
+  computeCraneSwatRelease,
+} from './swatMath';
 
 describe('BossProgression (4-Fuse Loop)', () => {
   it('progresses cleanly through all 4 rocket hits and red fuse pops before reaching wonky state', () => {
@@ -100,5 +106,43 @@ describe('checkSweptBoomHit (Tower Crane Swat Physics)', () => {
       targetRadius: 4.7,
     });
     expect(miss).toBeNull();
+  });
+
+  it('gates swat release tiers cleanly across graze (<50%), knockout (50–89%), and overdrive (90–100%)', () => {
+    const tap = computeCraneSwatRelease(0);
+    const under = computeCraneSwatRelease(0.45);
+    const ko = computeCraneSwatRelease(0.5);
+    const highKo = computeCraneSwatRelease(0.85);
+    const overdrive = computeCraneSwatRelease(0.95);
+
+    expect(tap.tier).toBe('graze');
+    expect(under.tier).toBe('graze');
+    // Even at max boom tip (26m), undercharged graze stays below knockout speed
+    expect(under.angularSpeed * 26).toBeLessThan(CRANE_KNOCKOUT_SPEED_MS);
+
+    expect(ko.tier).toBe('knockout');
+    expect(highKo.tier).toBe('knockout');
+    // At inner wonky orbit radius (16m), 50% knockout reliably clears threshold
+    expect(ko.angularSpeed * 16).toBeGreaterThanOrEqual(CRANE_KNOCKOUT_SPEED_MS);
+
+    expect(overdrive.tier).toBe('overdrive');
+    expect(overdrive.angularSpeed * 19).toBeGreaterThanOrEqual(CRANE_OVERDRIVE_SPEED_MS);
+
+    const megaHit = checkSweptBoomHit({
+      pivot: { x: 0, y: 19, z: 0 },
+      rMin: 8.5,
+      rMax: 26.8,
+      boomRadius: 1.65,
+      prevYaw: -0.45,
+      currYaw: 0.45,
+      angularVelocity: overdrive.angularSpeed,
+      targetCenter: { x: 0, y: 19.2, z: -20 },
+      targetRadius: 4.7,
+      knockoutSpeedMs: CRANE_KNOCKOUT_SPEED_MS,
+      overdriveSpeedMs: CRANE_OVERDRIVE_SPEED_MS,
+    });
+    expect(megaHit).not.toBeNull();
+    expect(megaHit!.isKnockout).toBe(true);
+    expect(megaHit!.isOverdrive).toBe(true);
   });
 });

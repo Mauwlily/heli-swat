@@ -110,8 +110,13 @@ const BLAST_DOME_FRAG = `
   varying vec3 vNormal;
   varying vec3 vViewPos;
   void main() {
-    float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewPos))), 2.2);
-    float alpha = fresnel * uOpacity;
+    float nLen = length(vNormal);
+    float vLen = length(vViewPos);
+    vec3 N = nLen > 1e-5 ? vNormal / nLen : vec3(0.0, 1.0, 0.0);
+    vec3 V = vLen > 1e-5 ? vViewPos / vLen : vec3(0.0, 0.0, 1.0);
+    float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+    float fresnel = pow(max(1.0 - ndotv, 1e-4), 2.2);
+    float alpha = clamp(fresnel * uOpacity, 0.0, 1.0);
     gl_FragColor = vec4(uColor * (1.2 + fresnel * 1.4), alpha);
   }
 `;
@@ -643,16 +648,20 @@ export class EffectsManager {
   /**
    * Massive directional crane-boom impact!
    */
-  public spawnSwatImpact(pos: THREE.Vector3, impulseDir: THREE.Vector3): void {
-    this.spawnFlashLight(pos, 0xfff0c2, 55, 0.65, 88);
+  public spawnSwatImpact(pos: THREE.Vector3, impulseDir: THREE.Vector3, isOverdrive = false): void {
+    const mult = isOverdrive ? 1.32 : 1.0;
+    this.spawnFlashLight(pos, isOverdrive ? 0xfff8d8 : 0xfff0c2, 58 * mult, 0.72 * mult, 95 * mult);
     // Vertical/tilted shock-cone perpendicular to strike vector + horizontal shockwave
-    this.spawnShockwave(pos, 22, 0xffe096, 0.52, impulseDir);
-    this.spawnShockwave(pos, 18, 0xff8c28, 0.62);
-    this.spawnBlastDome(pos, 16, 0xffc864, 0.45);
+    this.spawnShockwave(pos, 23 * mult, isOverdrive ? 0xfff2b2 : 0xffe096, 0.56, impulseDir);
+    this.spawnShockwave(pos, 19 * mult, 0xff8c28, 0.66);
+    if (isOverdrive) {
+      this.spawnShockwave(pos, 30, 0xfff8dc, 0.44, impulseDir);
+    }
+    this.spawnBlastDome(pos, 17 * mult, isOverdrive ? 0xffe28a : 0xffc864, 0.48);
 
-    this.spawnDirectedSparks(pos, impulseDir, 1.15, 95, 0xffd268, 36);
-    this.spawnSparks(pos, 48, 0xff6220, 26);
-    this.spawnExplosion(pos, 1.85);
+    this.spawnDirectedSparks(pos, impulseDir, 1.18, Math.round(95 * mult), 0xffd268, 36 * mult);
+    this.spawnSparks(pos, Math.round(48 * mult), 0xff6220, 26 * mult);
+    this.spawnExplosion(pos, 1.85 * mult);
 
     // Reflective shattered cockpit canopy glass shards spraying away
     for (let i = 0; i < 12; i++) {

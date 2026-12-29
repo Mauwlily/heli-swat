@@ -57,6 +57,16 @@ body,
   z-index: 5;
 }
 
+#shield-break-flash {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at center, transparent 46%, rgba(64, 196, 255, 0.48) 88%, rgba(160, 232, 255, 0.78) 100%);
+  box-shadow: inset 0 0 65px rgba(80, 206, 255, 0.75);
+  opacity: 0;
+  z-index: 5;
+}
+
 #skip-hint {
   position: absolute;
   bottom: 26px;
@@ -216,6 +226,41 @@ body,
 .fuse-slot.popped .fuse-lamp {
   background: #ff9f1c;
   box-shadow: 0 0 6px #ff9f1c;
+}
+
+#fuse-hp-wrap {
+  margin-bottom: 7px;
+}
+
+.fuse-hp-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+  color: #ff8e85;
+  margin-bottom: 3px;
+}
+
+.fuse-hp-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 3px;
+  background: rgba(255, 45, 35, 0.16);
+  border: 1px solid rgba(255, 68, 56, 0.42);
+  overflow: hidden;
+}
+
+#fuse-hp-fill {
+  height: 100%;
+  width: 100%;
+  background: linear-gradient(90deg, #ff2a20, #ff6d3a);
+  box-shadow: 0 0 10px rgba(255, 55, 40, 0.85);
+  transition: width 0.06s cubic-bezier(0.2, 0.9, 0.3, 1), filter 0.08s ease;
+}
+
+#fuse-hp-fill.hp-hit-flash {
+  filter: brightness(2.6) saturate(0.3);
 }
 
 #objective-banner {
@@ -401,11 +446,24 @@ body,
   transform: translate(-50%, -50%);
 }
 
+#hitmarker.hm-pop {
+  animation: hitmarkerPop 0.095s cubic-bezier(0.15, 0.9, 0.3, 1) forwards;
+}
+
+@keyframes hitmarkerPop {
+  from {
+    transform: translate(-50%, -50%) scale(1.62);
+  }
+  to {
+    transform: translate(-50%, -50%) scale(1.0);
+  }
+}
+
 .hm-diag {
   position: absolute;
   width: 10px;
   height: 2px;
-  background: #d8e2f0;
+  background: #c8d4e6;
   top: 50%;
   left: 50%;
   transform-origin: center;
@@ -427,7 +485,15 @@ body,
 #hitmarker.fuse-hit .hm-diag {
   background: #ff3828;
   height: 3px;
-  box-shadow: 0 0 8px #ff3828;
+  width: 12px;
+  box-shadow: 0 0 10px #ff3828;
+}
+
+#hitmarker.pop-burst .hm-diag {
+  background: #ffe078;
+  height: 4px;
+  width: 15px;
+  box-shadow: 0 0 14px #ff5a22, 0 0 6px #fff5c4;
 }
 
 #hitmarker-label {
@@ -445,6 +511,11 @@ body,
 
 #hitmarker.fuse-hit #hitmarker-label {
   color: #ff6256;
+}
+
+#hitmarker.pop-burst #hitmarker-label {
+  color: #ffe285;
+  font-size: 11px;
 }
 
 /* Launcher Sight HUD */
@@ -610,39 +681,111 @@ body,
   bottom: 34px;
   left: 50%;
   transform: translateX(-50%);
-  width: 420px;
-  background: rgba(14, 17, 23, 0.86);
+  width: 450px;
+  background: rgba(14, 17, 23, 0.88);
   border: 1px solid rgba(255, 188, 42, 0.5);
   border-radius: 6px;
   padding: 10px 14px;
   backdrop-filter: blur(6px);
+  transition: border-color 0.1s ease, box-shadow 0.1s ease;
+}
+
+.crane-gauge-wrap.ko-armed {
+  border-color: #5ef2a4;
+  box-shadow: 0 0 18px rgba(94, 242, 164, 0.35);
+}
+
+.crane-gauge-wrap.overdrive-armed {
+  border-color: #fff0a8;
+  box-shadow: 0 0 28px rgba(255, 198, 56, 0.72), inset 0 0 16px rgba(255, 110, 32, 0.25);
+  animation: overdriveBuzz 0.08s infinite alternate;
+}
+
+@keyframes overdriveBuzz {
+  from {
+    transform: translateX(-50%) translateY(0px);
+  }
+  to {
+    transform: translateX(-50%) translateY(-1.5px);
+  }
 }
 
 .crane-gauge-labels {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   font-size: 12px;
   font-weight: 800;
-  letter-spacing: 1.5px;
+  letter-spacing: 1.4px;
   color: #ffd269;
   margin-bottom: 6px;
 }
 
+#crane-whip-dir {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 3px;
+  background: rgba(255, 188, 42, 0.16);
+  border: 1px solid rgba(255, 188, 42, 0.45);
+  color: #ffe399;
+}
+
 .crane-gauge-track {
+  position: relative;
   width: 100%;
-  height: 16px;
+  height: 18px;
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.1);
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.18);
 }
 
+.crane-ovr-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 90%;
+  right: 0;
+  background: rgba(255, 240, 160, 0.2);
+  border-left: 1px dashed rgba(255, 240, 160, 0.65);
+  pointer-events: none;
+}
+
+.crane-ko-marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background: #ffffff;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+}
+
 #crane-charge-fill {
   height: 100%;
   width: 0%;
-  background: linear-gradient(90deg, #ffae22 0%, #ff5722 70%, #ff2424 100%);
+  background: linear-gradient(90deg, #ffae22 0%, #ff6a1c 55%, #ff2b24 88%, #fff6c4 100%);
   box-shadow: 0 0 14px rgba(255, 110, 30, 0.85);
-  transition: width 0.04s linear;
+  transition: width 0.03s linear;
+}
+
+.crane-scale-ticks {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 3px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: #8b9bb0;
+}
+
+.crane-scale-ticks .tick-ko {
+  color: #e6f2ff;
+}
+
+.crane-scale-ticks .tick-ovr {
+  color: #ffe388;
 }
 
 #crane-range-hint {
@@ -782,6 +925,12 @@ body,
   font-weight: 900;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+  transition: color 0.1s ease;
+}
+
+#ammo-mag.low-ammo {
+  color: #ff4a3d;
+  text-shadow: 0 0 12px rgba(255, 60, 45, 0.75);
 }
 
 .ammo-sep {

@@ -730,7 +730,8 @@ export class CraneDashDisplay {
     heliRelYaw: number,
     inRange: boolean,
     occupied: boolean,
-    timeSec: number
+    timeSec: number,
+    whipSign: 1 | -1 = 1
   ): void {
     const ctx = this.ctx;
     ctx.fillStyle = '#0d1218';
@@ -770,55 +771,90 @@ export class CraneDashDisplay {
     ctx.lineTo(rx, ry - rr + 6);
     ctx.stroke();
 
+    // Directional planned whip chevron
+    ctx.fillStyle = charge >= 0.9 ? '#fff2b2' : charge >= 0.5 ? '#5cf2a4' : '#ffaa38';
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText(whipSign > 0 ? '<<<' : '>>>', whipSign > 0 ? rx - 46 : rx + 12, ry - 26);
+
     // Heli blip
     const bx = rx + Math.sin(-heliRelYaw) * (rr * 0.72);
     const by = ry - Math.cos(-heliRelYaw) * (rr * 0.72);
-    const blink = Math.sin(timeSec * 12) > 0;
+    const blink = Math.sin(timeSec * 14) > 0;
     ctx.fillStyle = inRange ? (blink ? '#ff4430' : '#ffaa30') : '#ff6b4a';
     ctx.beginPath();
     ctx.arc(bx, by, 7, 0, Math.PI * 2);
     ctx.fill();
 
-    // Right: Hydraulic Overdrive torque bar
+    // Right: Hydraulic Overdrive torque bar with 50% KO & 90% OVR notches
     ctx.fillStyle = '#ffd278';
     ctx.font = 'bold 20px monospace';
-    ctx.fillText('HYDRAULIC OVERDRIVE', 206, 48);
+    ctx.fillText('HYDRAULIC OVERDRIVE', 206, 44);
 
     const barX = 206;
-    const barY = 66;
+    const barY = 58;
     const barW = 276;
     const barH = 38;
     ctx.fillStyle = '#1b222c';
     ctx.fillRect(barX, barY, barW, barH);
+
+    // Subtle Overdrive zone highlight (90%..100%)
+    const ovrX = barX + Math.round(barW * 0.9);
+    ctx.fillStyle = 'rgba(255, 240, 160, 0.16)';
+    ctx.fillRect(ovrX, barY + 2, barX + barW - ovrX - 2, barH - 4);
+
     const grad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
     grad.addColorStop(0, '#ffae22');
-    grad.addColorStop(0.65, '#ff5722');
-    grad.addColorStop(1, '#fff0b3');
+    grad.addColorStop(0.5, '#ff731c');
+    grad.addColorStop(0.88, '#ff3524');
+    grad.addColorStop(1, '#fff5c2');
     ctx.fillStyle = grad;
     ctx.fillRect(barX + 3, barY + 3, Math.max(0, (barW - 6) * charge), barH - 6);
-    ctx.strokeStyle = '#ff9d2e';
+
+    // 50% KO threshold vertical notch
+    const koX = barX + Math.round(barW * 0.5);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(koX, barY - 3);
+    ctx.lineTo(koX, barY + barH + 3);
+    ctx.stroke();
+
+    ctx.strokeStyle = charge >= 0.9 ? '#fff2b0' : '#ff9d2e';
     ctx.lineWidth = 2;
     ctx.strokeRect(barX, barY, barW, barH);
 
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.font = 'bold 12px monospace';
+    ctx.fillText('KO 50%', koX - 20, barY + barH + 15);
+    ctx.fillStyle = '#ffe999';
+    ctx.fillText('OVR', ovrX - 4, barY + barH + 15);
+
     // Status line
-    ctx.font = 'bold 24px monospace';
+    ctx.font = 'bold 22px monospace';
     if (!occupied) {
       ctx.fillStyle = '#8fa0b6';
-      ctx.fillText('STANDBY // AWAITING OP', 206, 146);
-    } else if (charge > 0.75) {
-      ctx.fillStyle = blink ? '#fff3c4' : '#ff4b36';
-      ctx.fillText('OVERDRIVE ARMED — RELEASE!', 206, 146);
-    } else if (inRange) {
+      ctx.fillText('STANDBY // AWAITING OP', 206, 148);
+    } else if (charge >= 0.9) {
+      ctx.fillStyle = blink ? '#fff8d4' : '#ff4430';
+      ctx.fillText('OVERDRIVE MAX — SWAT!', 206, 148);
+    } else if (charge >= 0.5) {
       ctx.fillStyle = '#5cf2a4';
-      ctx.fillText('TARGET IN STRIKE ARC', 206, 146);
+      ctx.fillText('KO ARMED — RELEASE!', 206, 148);
+    } else if (inRange) {
+      ctx.fillStyle = '#ffd066';
+      ctx.fillText('HOLD [LMB] PAST 50%!', 206, 148);
     } else {
       ctx.fillStyle = '#ffb84d';
-      ctx.fillText('TRACKING HV-88...', 206, 146);
+      ctx.fillText('TRACKING HV-88...', 206, 148);
     }
 
-    ctx.fillStyle = 'rgba(255, 220, 140, 0.7)';
+    ctx.fillStyle = 'rgba(255, 220, 140, 0.78)';
     ctx.font = 'bold 16px monospace';
-    ctx.fillText(`TORQUE: ${Math.round(charge * 100)}%`, 206, 174);
+    ctx.fillText(
+      `TORQUE: ${Math.round(charge * 100)}%   ${whipSign > 0 ? '[SWAT LEFT]' : '[SWAT RIGHT]'}`,
+      206,
+      176
+    );
 
     this.texture.needsUpdate = true;
   }

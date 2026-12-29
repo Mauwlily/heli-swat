@@ -3,6 +3,7 @@ import type { AudioEngine } from './AudioEngine';
 import type { EffectsManager } from './Effects';
 import type { DockyardTextures } from './Textures';
 import type { LauncherSite } from './World';
+import { Spring1D, type TraumaSample, expDecayFactor } from './feelMath';
 
 export interface MountedLauncherUnit {
   id: string;
@@ -16,6 +17,7 @@ export interface MountedLauncherUnit {
   beaconRing: THREE.Mesh;
   beaconLight: THREE.PointLight;
   muzzlePoint: THREE.Object3D;
+  backblastPoint: THREE.Object3D;
 }
 
 interface PlayerGuidedRocket {
@@ -24,6 +26,8 @@ interface PlayerGuidedRocket {
   velocity: THREE.Vector3;
   homing: boolean;
   life: number;
+  boostTimer: number;
+  boosted: boolean;
   sourceLauncher: MountedLauncherUnit;
 }
 
@@ -37,6 +41,8 @@ export class LauncherManager {
   private pitch = 0.35;
   private lockBeepTimer = 0;
   private activeRocket: PlayerGuidedRocket | null = null;
+  private readonly recoilSpring = new Spring1D(240, 18);
+  private readonly fovKickSpring = new Spring1D(180, 16);
 
   private readonly scene: THREE.Scene;
   private readonly textures: DockyardTextures;
@@ -161,6 +167,10 @@ export class LauncherManager {
     muzzlePoint.position.set(0, 0, -1.72);
     turretPitchGroup.add(muzzlePoint);
 
+    const backblastPoint = new THREE.Object3D();
+    backblastPoint.position.set(0, 0, 1.1);
+    turretPitchGroup.add(backblastPoint);
+
     // Tall translucent additive beacon beam & pulsing ground ring
     const beamGeo = new THREE.CylinderGeometry(0.24, 0.75, 24, 14, 1, true);
     const beamMat = new THREE.MeshBasicMaterial({
@@ -208,6 +218,7 @@ export class LauncherManager {
       beaconRing,
       beaconLight,
       muzzlePoint,
+      backblastPoint,
     };
   }
 
@@ -215,6 +226,8 @@ export class LauncherManager {
     this.mountedUnit = null;
     this.lockProgress = 0;
     this.reloadCooldown = 0;
+    this.recoilSpring.reset();
+    this.fovKickSpring.reset();
     if (this.activeRocket) {
       this.scene.remove(this.activeRocket.mesh);
       this.activeRocket = null;
@@ -226,6 +239,7 @@ export class LauncherManager {
       u.beaconLight.intensity = 4.2;
       u.turretYawGroup.rotation.y = 0;
       u.turretPitchGroup.rotation.x = 0.25;
+      u.turretPitchGroup.position.z = 0;
     }
   }
 
@@ -247,6 +261,9 @@ export class LauncherManager {
     this.mountedUnit = unit;
     this.lockProgress = 0;
     this.reloadCooldown = 0;
+    this.recoilSpring.reset();
+    this.fovKickSpring.reset();
+    this.audio.playMechanicalLatch('mount');
 
     const toHeli = heliPos.clone().sub(unit.position);
     this.yaw = Math.atan2(-toHeli.x, -toHeli.z);
@@ -254,7 +271,11 @@ export class LauncherManager {
     this.pitch = THREE.MathUtils.clamp(Math.atan2(toHeli.y - 1.6, horiz), -0.1, 1.15);
   }
 
-  public dismount(): void {
+  public dismount(silent = false): void {
+    if (this.mountedUnit) {
+      this.mountedUnit.turretPitchGroup.position.z = 0;
+      if (!silent) this.audio.playMechanicalLatch('dismount');
+    }
     this.mountedUnit = null;
     this.lockProgress = 0;
   }
@@ -314,18 +335,29 @@ export class LauncherManager {
     this.activeRocket = {
       mesh,
       position: startPos.clone(),
-      velocity: dir.multiplyScalar(54),
+      velocity: dir.clone().multiplyScalar(32),
       homing,
       life: 4.0,
+      boostTimer: 0.12,
+      boosted: false,
       sourceLauncher: this.mountedUnit,
     };
 
+    // Physical turret tube kickback + FOV surge + rear backblast plume!
+    this.recoilSpring.impulse(6.8);
+    this.fovKickSpring.impulse(36);
     this.reloadCooldown = 2.0;
     this.audio.playRocketLaunch();
-    this.effects.spawnFlashLight(startPos, 0xffaa38, 14, 0.25, 22);
-    this.effects.spawnMuzzleFlare(startPos, 2.2, 0xffb84a, 0.14);
-    this.effects.spawnSparks(startPos, 20, 0xffc85c, 13);
+    this.effects.spawnFlashLight(startPos, 0xffaa38, 16, 0.28, 24);
+    this.effects.spawnMuzzleFlare(startPos, 2.5, 0xffb84a, 0.14);
+    this.effects.spawnSparks(startPos, 24, 0xffc85c, 15);
     this.effects.spawnSmoke(startPos, 0xd8dce4, 1.8, 2.2, 1.35, false);
+
+    const backPos = new THREE.Vector3();
+    this.mountedUnit.backblastPoint.getWorldPosition(backPos);
+    const backDir = dir.clone().negate();
+    this.effects.spawnDirectedSparks(backPos, backDir, 0.75, 18, 0xffb84c, 18);
+    this.effects.spawnSmoke(backPos, 0xd8dce4, 2.2, 1.8, 1.1, false);
     return true;
   }
 
@@ -335,7 +367,7 @@ export class LauncherManager {
     camera: THREE.PerspectiveCamera,
     heliPos: THREE.Vector3,
     showBeacons: boolean,
-    shakeOffset: THREE.Vector3,
+    trauma: TraumaSample,
     onRocketHitHeli: (launcher: MountedLauncherUnit) => void
   ): void {
     for (const u of this.units) {
@@ -357,22 +389,31 @@ export class LauncherManager {
       this.reloadCooldown = Math.max(0, this.reloadCooldown - dt);
     }
 
+    const recoilZ = this.recoilSpring.step(dt);
+    const fovKick = this.fovKickSpring.step(dt);
+
     if (this.mountedUnit) {
       this.mountedUnit.turretYawGroup.rotation.y = this.yaw;
-      this.mountedUnit.turretPitchGroup.rotation.x = this.pitch;
+      this.mountedUnit.turretPitchGroup.rotation.x = this.pitch + recoilZ * 0.14;
+      this.mountedUnit.turretPitchGroup.position.z = Math.max(-0.08, recoilZ * 0.16);
 
       const pivotPos = this.mountedUnit.position.clone().add(new THREE.Vector3(0, 2.25, 0));
-      const camBack = new THREE.Vector3(0, 0.25, 1.55).applyEuler(
+      const camBack = new THREE.Vector3(0, 0.25, 1.55 + Math.max(0, recoilZ * 0.08)).applyEuler(
         new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ')
       );
 
-      camera.fov = THREE.MathUtils.lerp(camera.fov, 54, Math.min(1, dt * 10));
+      camera.fov += (54 - camera.fov) * expDecayFactor(12, dt);
+      camera.fov = THREE.MathUtils.clamp(camera.fov + fovKick * 0.35, 46, 68);
       camera.updateProjectionMatrix();
-      camera.position.copy(pivotPos).add(camBack).add(shakeOffset);
+      camera.position.set(
+        pivotPos.x + camBack.x + trauma.posX,
+        pivotPos.y + camBack.y + trauma.posY,
+        pivotPos.z + camBack.z + trauma.posZ
+      );
       camera.rotation.order = 'YXZ';
-      camera.rotation.y = this.yaw;
-      camera.rotation.x = this.pitch;
-      camera.rotation.z = 0;
+      camera.rotation.y = this.yaw + trauma.rotYaw;
+      camera.rotation.x = this.pitch + recoilZ * 0.09 + trauma.rotPitch;
+      camera.rotation.z = trauma.rotRoll;
 
       const aimDir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
       const toHeli = heliPos.clone().sub(camera.position).normalize();
@@ -385,11 +426,11 @@ export class LauncherManager {
 
         this.lockBeepTimer -= dt;
         if (!prevLocked && nowLocked) {
-          this.audio.playLockBeep(true);
-          this.lockBeepTimer = 0.22;
+          this.audio.playLockBeep(true, 1);
+          this.lockBeepTimer = 0.24;
         } else if (this.lockBeepTimer <= 0) {
-          this.audio.playLockBeep(nowLocked);
-          this.lockBeepTimer = nowLocked ? 0.24 : 0.16;
+          this.audio.playLockBeep(nowLocked, this.lockProgress);
+          this.lockBeepTimer = nowLocked ? 0.26 : 0.14;
         }
       } else {
         this.lockProgress = Math.max(0, this.lockProgress - dt * 1.2);
@@ -400,9 +441,21 @@ export class LauncherManager {
       const r = this.activeRocket;
       r.life -= dt;
 
+      // Two-stage booster ignition pop -> high-speed homing surge!
+      if (!r.boosted) {
+        r.boostTimer -= dt;
+        if (r.boostTimer <= 0) {
+          r.boosted = true;
+          r.velocity.normalize().multiplyScalar(78);
+          this.effects.spawnMuzzleFlare(r.position, 2.6, 0xfff0b8, 0.12);
+          this.effects.spawnSparks(r.position, 14, 0xffd268, 12);
+        }
+      }
+
       if (r.homing) {
         const desiredDir = heliPos.clone().add(new THREE.Vector3(0, -0.8, 0)).sub(r.position).normalize();
-        r.velocity.lerp(desiredDir.multiplyScalar(64), Math.min(1, dt * 10.5));
+        const targetSpeed = r.boosted ? 78 : 36;
+        r.velocity.lerp(desiredDir.multiplyScalar(targetSpeed), expDecayFactor(r.boosted ? 13 : 6, dt));
       }
 
       r.position.addScaledVector(r.velocity, dt);
@@ -410,12 +463,12 @@ export class LauncherManager {
       r.mesh.lookAt(r.position.clone().add(r.velocity));
 
       this.effects.spawnSmoke(r.position, 0xe8edf5, 1.35, 0.5, 0.95, false);
-      if (Math.random() < 0.7) {
-        this.effects.spawnSmoke(r.position, 0xff8c28, 0.85, 0.3, 0.22, true);
+      if (Math.random() < 0.78) {
+        this.effects.spawnSmoke(r.position, 0xff8c28, 0.92, 0.3, 0.22, true);
       }
 
       const distToHeli = r.position.distanceTo(heliPos);
-      if (distToHeli < 5.0) {
+      if (distToHeli < 5.2) {
         const hitLauncher = r.sourceLauncher;
         hitLauncher.used = true;
         hitLauncher.beaconBeam.visible = false;
@@ -424,7 +477,7 @@ export class LauncherManager {
 
         this.scene.remove(r.mesh);
         this.activeRocket = null;
-        this.dismount();
+        this.dismount(true);
         onRocketHitHeli(hitLauncher);
       } else if (r.life <= 0 || r.position.y <= 0.2) {
         this.effects.spawnExplosion(r.position, 1.1);

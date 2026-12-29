@@ -13,6 +13,7 @@
       <div id="damage-vignette"></div>
       <div id="hit-flash"></div>
       <div id="impact-slam"></div>
+      <div id="shield-break-flash"></div>
       <div id="damage-arc" class="hidden"></div>
 
       <!-- In-Game HUD -->
@@ -39,6 +40,15 @@
             <div class="fuse-slot" data-index="3">
               <div class="fuse-lamp"></div>
               <span>FUSE 04</span>
+            </div>
+          </div>
+          <div id="fuse-hp-wrap" class="hidden">
+            <div class="fuse-hp-label">
+              <span>EXPOSED FUSE INTEGRITY</span>
+              <span id="fuse-hp-val">100%</span>
+            </div>
+            <div class="fuse-hp-track">
+              <div id="fuse-hp-fill"></div>
             </div>
           </div>
           <div id="objective-banner">REACH A MOUNTED ROCKET LAUNCHER</div>
@@ -96,13 +106,21 @@
               <span>[RMB] REVERSE WHIP</span>
             </div>
           </div>
-          <div class="crane-gauge-wrap">
+          <div class="crane-gauge-wrap" id="crane-gauge-wrap">
             <div class="crane-gauge-labels">
               <span>HYDRAULIC TORQUE</span>
+              <span id="crane-whip-dir">SWAT RIGHT &#9654;</span>
               <span id="crane-charge-pct">0%</span>
             </div>
             <div class="crane-gauge-track">
+              <div class="crane-ovr-zone"></div>
               <div id="crane-charge-fill"></div>
+              <div class="crane-ko-marker" title="50% Knockout Threshold"></div>
+            </div>
+            <div class="crane-scale-ticks">
+              <span>0%</span>
+              <span class="tick-ko">50% KO LINE</span>
+              <span class="tick-ovr">90% OVERDRIVE</span>
             </div>
             <div id="crane-range-hint">WAIT FOR THE WONKY HELI TO DRIFT INTO BOOM RANGE!</div>
           </div>
@@ -144,7 +162,7 @@
             <span id="ammo-cap">30</span>
           </div>
           <div id="reload-hint" class="hidden">RELOADING...</div>
-          <div class="controls-mini">[RMB] ADS &nbsp; [SHIFT] SPRINT &nbsp; [C] CROUCH &nbsp; [R] RELOAD</div>
+          <div class="controls-mini">[RMB] ADS &nbsp; [SHIFT] SPRINT &nbsp; [SHIFT+C] SLIDE &nbsp; [R] RELOAD</div>
         </div>
       </div>
 

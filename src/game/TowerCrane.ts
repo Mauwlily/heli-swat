@@ -2,7 +2,16 @@ import * as THREE from 'three';
 import type { AudioEngine } from './AudioEngine';
 import type { EffectsManager } from './Effects';
 import { CraneDashDisplay, type DockyardTextures } from './Textures';
-import { checkSweptBoomHit, type BoomSweepHit } from './swatMath';
+import { Spring1D, type TraumaSample, expDecayFactor } from './feelMath';
+import {
+  CRANE_KNOCKOUT_CHARGE,
+  CRANE_KNOCKOUT_SPEED_MS,
+  CRANE_OVERDRIVE_CHARGE,
+  CRANE_OVERDRIVE_SPEED_MS,
+  checkSweptBoomHit,
+  computeCraneSwatRelease,
+  type BoomSweepHit,
+} from './swatMath';
 
 export class TowerCrane {
   public readonly pivotPos = new THREE.Vector3(0, 19.0, 0);
@@ -17,12 +26,17 @@ export class TowerCrane {
 
   private prevYaw = 0;
   private isCharging = false;
+  private reachedKnockout = false;
+  private reachedOverdrive = false;
+  private lockedWhipSign: 1 | -1 | null = null;
   private slewInput = 0;
   private whipCooldown = 0;
-  private preferredWhipDir = 1;
+  private grazeCooldown = 0;
+  private preferredWhipDir: 1 | -1 = 1;
   private recoilAmp = 0;
   private recoilPhase = 0;
   private sparkTimer = 0;
+  private readonly fovKickSpring = new Spring1D(165, 16);
 
   public readonly turntable = new THREE.Group();
   private readonly leftLever: THREE.Mesh;
@@ -342,10 +356,15 @@ export class TowerCrane {
     this.angularVelocity = 0;
     this.charge = 0;
     this.isCharging = false;
+    this.reachedKnockout = false;
+    this.reachedOverdrive = false;
+    this.lockedWhipSign = null;
     this.isOccupied = false;
     this.slewInput = 0;
     this.whipCooldown = 0;
+    this.grazeCooldown = 0;
     this.recoilAmp = 0;
+    this.fovKickSpring.reset();
     this.turntable.rotation.set(0, 0, 0);
     this.cabBeaconLight.intensity = 0;
     this.cabBeaconRing.visible = false;
@@ -356,7 +375,12 @@ export class TowerCrane {
     this.isOccupied = true;
     this.charge = 0;
     this.isCharging = false;
+    this.reachedKnockout = false;
+    this.reachedOverdrive = false;
+    this.lockedWhipSign = null;
+    this.grazeCooldown = 0;
     this.angularVelocity = 0;
+    this.fovKickSpring.reset();
 
     const heliAngle = Math.atan2(-heliPos.x, -heliPos.z);
     this.yaw = heliAngle - 0.65;
@@ -367,6 +391,9 @@ export class TowerCrane {
   public exitCab(): void {
     this.isOccupied = false;
     this.isCharging = false;
+    this.reachedKnockout = false;
+    this.reachedOverdrive = false;
+    this.lockedWhipSign = null;
     this.charge = 0;
     this.swingTrailMat.opacity = 0;
     this.audio.updateCraneAudio(false, 0, 0);
@@ -374,19 +401,49 @@ export class TowerCrane {
 
   public setSlewKeyInput(dir: number): void {
     this.slewInput = dir;
-    if (dir !== 0) this.preferredWhipDir = dir;
+    if (dir !== 0) {
+      this.preferredWhipDir = dir > 0 ? 1 : -1;
+      if (this.isCharging) {
+        this.lockedWhipSign = this.preferredWhipDir;
+      }
+    }
   }
 
   public applyMouseSlew(dx: number): void {
     if (!this.isOccupied) return;
-    const impulse = -dx * 0.0042;
-    this.angularVelocity = THREE.MathUtils.clamp(this.angularVelocity + impulse, -1.6, 1.6);
+    const impulse = -dx * 0.0044;
+    this.angularVelocity = THREE.MathUtils.clamp(this.angularVelocity + impulse, -1.65, 1.65);
     if (Math.abs(dx) > 1.5) this.preferredWhipDir = dx > 0 ? -1 : 1;
+  }
+
+  public getPlannedWhipSign(heliPos: THREE.Vector3, dirOverride = 0): 1 | -1 {
+    if (dirOverride === 0 && this.lockedWhipSign !== null) {
+      return this.lockedWhipSign;
+    }
+    if (dirOverride === 0 && this.slewInput !== 0) {
+      return this.slewInput > 0 ? 1 : -1;
+    }
+
+    const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
+    let diff = heliYaw - this.yaw;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+
+    if (dirOverride !== 0) return diff >= 0 ? -1 : 1;
+    if (Math.abs(diff) > 0.08) return diff >= 0 ? 1 : -1;
+    return this.preferredWhipDir;
   }
 
   public setChargeHeld(held: boolean, heliPos: THREE.Vector3): void {
     if (!this.isOccupied) return;
     if (held && this.whipCooldown <= 0) {
+      if (!this.isCharging) {
+        this.reachedKnockout = this.charge >= CRANE_KNOCKOUT_CHARGE;
+        this.reachedOverdrive = this.charge >= CRANE_OVERDRIVE_CHARGE;
+        // Lock strike direction on press so it never flips unexpectedly mid-charge
+        this.lockedWhipSign = null;
+        this.lockedWhipSign = this.getPlannedWhipSign(heliPos, 0);
+      }
       this.isCharging = true;
     } else if (!held && this.isCharging) {
       this.isCharging = false;
@@ -397,24 +454,41 @@ export class TowerCrane {
   public triggerReverseWhip(heliPos: THREE.Vector3): void {
     if (!this.isOccupied || this.whipCooldown > 0) return;
     this.isCharging = false;
+    this.lockedWhipSign = null;
     this.releasePowerSwat(heliPos, -1);
   }
 
   private releasePowerSwat(heliPos: THREE.Vector3, dirOverride: number): void {
-    const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
-    let diff = heliYaw - this.yaw;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
+    const whipSign = this.getPlannedWhipSign(heliPos, dirOverride);
+    const release = computeCraneSwatRelease(this.charge);
 
-    let whipSign: number;
-    if (dirOverride !== 0) whipSign = diff >= 0 ? -1 : 1;
-    else if (Math.abs(diff) > 0.08) whipSign = diff >= 0 ? 1 : -1;
-    else whipSign = this.preferredWhipDir || 1;
-
-    const powerFactor = Math.max(0.42, this.charge);
-    this.angularVelocity = (2.1 + powerFactor * 2.45) * whipSign;
+    this.angularVelocity = release.angularSpeed * whipSign;
     this.charge = 0;
-    this.whipCooldown = 0.42;
+    this.reachedKnockout = false;
+    this.reachedOverdrive = false;
+    this.lockedWhipSign = null;
+    this.whipCooldown = 0.34;
+    this.grazeCooldown = 0;
+
+    this.audio.playCraneWhipRelease(release.tier);
+    this.fovKickSpring.impulse(
+      release.tier === 'overdrive' ? 52 : release.tier === 'knockout' ? 36 : 16
+    );
+
+    if (release.tier !== 'graze') {
+      const hp = new THREE.Vector3();
+      this.hammerAnchor.getWorldPosition(hp);
+      this.effects.spawnSparks(
+        hp,
+        release.tier === 'overdrive' ? 28 : 14,
+        release.tier === 'overdrive' ? 0xfff0b0 : 0xffaa38,
+        18
+      );
+    }
+  }
+
+  public notifyGrazeHit(): void {
+    this.grazeCooldown = 0.55;
   }
 
   public isHeliInStrikeRange(heliPos: THREE.Vector3): boolean {
@@ -430,7 +504,7 @@ export class TowerCrane {
     heliPos: THREE.Vector3,
     highlightCrane: boolean,
     checkCollision: boolean,
-    shakeOffset: THREE.Vector3
+    trauma: TraumaSample
   ): BoomSweepHit | null {
     // Blinking aviation obstruction light
     const blink = Math.sin(timeSec * 3.6) > 0.58;
@@ -457,7 +531,10 @@ export class TowerCrane {
     }
 
     if (this.whipCooldown > 0) this.whipCooldown = Math.max(0, this.whipCooldown - dt);
+    if (this.grazeCooldown > 0) this.grazeCooldown = Math.max(0, this.grazeCooldown - dt);
     this.prevYaw = this.yaw;
+
+    const plannedSign = this.getPlannedWhipSign(heliPos);
 
     // Live dashboard update
     const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
@@ -469,30 +546,59 @@ export class TowerCrane {
       relYaw,
       this.isHeliInStrikeRange(heliPos),
       this.isOccupied,
-      timeSec
+      timeSec,
+      plannedSign
     );
 
-    if (this.isOccupied) {
-      if (this.isCharging) {
-        this.charge = Math.min(1, this.charge + dt * 1.28);
-        this.angularVelocity *= Math.max(0, 1 - dt * 5.5);
+    const fovKick = this.fovKickSpring.step(dt);
 
-        // Emit electric/hydraulic overdrive sparks off hammerhead while charging!
-        this.sparkTimer -= dt;
-        if (this.charge > 0.3 && this.sparkTimer <= 0) {
-          this.sparkTimer = 0.09 - this.charge * 0.05;
+    if (this.isOccupied) {
+      // Always allow smooth A/D slewing — even while charging — so aiming never feels locked!
+      if (this.slewInput !== 0) {
+        this.angularVelocity += this.slewInput * 4.6 * dt;
+        if (Math.abs(this.angularVelocity) < 1.85) {
+          this.angularVelocity = THREE.MathUtils.clamp(this.angularVelocity, -1.8, 1.8);
+        }
+      }
+
+      if (this.isCharging) {
+        // Snappy charge cadence: ~0.30s to 50% KO line, ~0.60s to 100% Overdrive
+        this.charge = Math.min(1, this.charge + dt * 1.65);
+        // Gentle damping so manual mouse/key adjustments remain responsive while charging
+        this.angularVelocity *= Math.max(0, 1 - dt * 3.2);
+
+        if (!this.reachedKnockout && this.charge >= CRANE_KNOCKOUT_CHARGE) {
+          this.reachedKnockout = true;
+          this.audio.playCraneChargeReady('knockout');
+          this.fovKickSpring.impulse(-8);
           const hp = new THREE.Vector3();
           this.hammerAnchor.getWorldPosition(hp);
-          this.effects.spawnSparks(hp, Math.round(2 + this.charge * 5), 0xffc652, 8 + this.charge * 8);
+          this.effects.spawnSparks(hp, 12, 0xffaa38, 12);
+        }
+        if (!this.reachedOverdrive && this.charge >= CRANE_OVERDRIVE_CHARGE) {
+          this.reachedOverdrive = true;
+          this.audio.playCraneChargeReady('overdrive');
+          this.fovKickSpring.impulse(-12);
+          const hp = new THREE.Vector3();
+          this.hammerAnchor.getWorldPosition(hp);
+          this.effects.spawnSparks(hp, 24, 0xfff0b2, 16);
+        }
+
+        // Emit electric/hydraulic overdrive sparks off hammerhead while charging
+        this.sparkTimer -= dt;
+        if (this.charge > 0.25 && this.sparkTimer <= 0) {
+          this.sparkTimer = this.charge >= CRANE_OVERDRIVE_CHARGE ? 0.035 : 0.085 - this.charge * 0.045;
+          const hp = new THREE.Vector3();
+          this.hammerAnchor.getWorldPosition(hp);
+          this.effects.spawnSparks(
+            hp,
+            Math.round(3 + this.charge * 6),
+            this.charge >= CRANE_OVERDRIVE_CHARGE ? 0xfff0a8 : 0xffc652,
+            9 + this.charge * 9
+          );
         }
       } else {
-        if (this.slewInput !== 0) {
-          this.angularVelocity += this.slewInput * 4.2 * dt;
-          if (Math.abs(this.angularVelocity) < 1.8) {
-            this.angularVelocity = THREE.MathUtils.clamp(this.angularVelocity, -1.7, 1.7);
-          }
-        }
-        const damping = Math.abs(this.angularVelocity) > 2.0 ? 1.85 : 3.2;
+        const damping = Math.abs(this.angularVelocity) > 2.2 ? 1.65 : 3.4;
         this.angularVelocity *= Math.max(0, 1 - damping * dt);
       }
 
@@ -502,7 +608,8 @@ export class TowerCrane {
       // Dynamic boom swing motion-blur ribbon
       const absVel = Math.abs(this.angularVelocity);
       if (absVel > 1.35) {
-        this.swingTrailMat.opacity = Math.min(0.42, (absVel - 1.35) * 0.16);
+        this.swingTrailMat.opacity = Math.min(0.55, (absVel - 1.35) * 0.18);
+        this.swingTrailMat.color.setHex(absVel > 4.2 ? 0xfff0a6 : 0xffaa38);
         this.swingTrailMesh.scale.x = this.angularVelocity >= 0 ? -1 : 1;
         this.swingTrailMesh.rotation.y = this.angularVelocity >= 0 ? 0.08 : -0.08;
       } else {
@@ -511,35 +618,44 @@ export class TowerCrane {
 
       // Animate interior levers, cab warning light & hammer glow
       const leverTilt = THREE.MathUtils.clamp(-this.angularVelocity * 0.25, -0.55, 0.55);
-      this.leftLever.rotation.x = -this.charge * 0.65 + leverTilt * 0.3;
-      this.rightLever.rotation.x = -this.charge * 0.65 - leverTilt * 0.3;
+      this.leftLever.rotation.x = -this.charge * 0.72 + leverTilt * 0.3;
+      this.rightLever.rotation.x = -this.charge * 0.72 - leverTilt * 0.3;
       this.hammerGlowMat.emissiveIntensity =
-        0.55 + this.charge * 4.4 + Math.min(3.0, absVel * 0.85);
+        0.55 +
+        this.charge * 5.2 +
+        (this.charge >= CRANE_OVERDRIVE_CHARGE ? Math.sin(timeSec * 28) * 1.4 : 0) +
+        Math.min(3.5, absVel * 0.9);
       this.cabInteriorLight.intensity =
-        0.6 + this.charge * (1.8 + Math.sin(timeSec * 18) * 0.8);
+        0.6 + this.charge * (2.2 + Math.sin(timeSec * 22) * 0.9);
 
       this.audio.updateCraneAudio(true, this.angularVelocity, this.charge);
 
-      const chargeRumble = this.charge * 0.055;
-      const rumbleVec = new THREE.Vector3(
-        (Math.random() - 0.5) * chargeRumble,
-        (Math.random() - 0.5) * chargeRumble,
-        (Math.random() - 0.5) * chargeRumble
-      );
+      const chargeRumble = this.charge * (this.charge >= CRANE_OVERDRIVE_CHARGE ? 0.07 : 0.04);
+      const rumbleX = (Math.random() - 0.5) * chargeRumble;
+      const rumbleY = (Math.random() - 0.5) * chargeRumble;
+      const rumbleZ = (Math.random() - 0.5) * chargeRumble;
 
-      const targetFov = 84 + this.charge * 9 + Math.min(7, absVel * 1.6);
-      camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(1, dt * 10));
+      // Subtle FOV pull while charging -> crisp expansion on whip release
+      const baseFov = this.isCharging ? 84 - this.charge * 5.0 : 84 + Math.min(8, absVel * 1.9);
+      camera.fov += (baseFov - camera.fov) * expDecayFactor(12, dt);
+      camera.fov = THREE.MathUtils.clamp(camera.fov + fovKick * 0.32, 74, 102);
       camera.updateProjectionMatrix();
 
       const localEye = new THREE.Vector3(2.15, 0.65, -1.25);
       const worldEye = localEye.applyMatrix4(this.turntable.matrixWorld);
-      camera.position.copy(worldEye).add(shakeOffset).add(rumbleVec);
+      camera.position.set(
+        worldEye.x + trauma.posX + rumbleX,
+        worldEye.y + trauma.posY + rumbleY,
+        worldEye.z + trauma.posZ + rumbleZ
+      );
       camera.rotation.order = 'YXZ';
-      camera.rotation.y = this.yaw + 0.04;
-      camera.rotation.x = -0.05;
-      camera.rotation.z = THREE.MathUtils.clamp(-this.angularVelocity * 0.032, -0.14, 0.14);
+      camera.rotation.y = this.yaw + 0.04 + trauma.rotYaw;
+      camera.rotation.x = -0.05 + trauma.rotPitch;
+      camera.rotation.z =
+        THREE.MathUtils.clamp(-this.angularVelocity * 0.032, -0.14, 0.14) + trauma.rotRoll;
 
-      if (checkCollision && absVel > 0.35) {
+      // Only register boom hits when swinging purposefully (never while gently aiming or on graze cooldown)
+      if (checkCollision && absVel > 1.2 && this.grazeCooldown <= 0) {
         return checkSweptBoomHit({
           pivot: { x: this.pivotPos.x, y: this.pivotPos.y + 0.35, z: this.pivotPos.z },
           rMin: this.boomMinR,
@@ -550,7 +666,8 @@ export class TowerCrane {
           angularVelocity: this.angularVelocity,
           targetCenter: { x: heliPos.x, y: heliPos.y, z: heliPos.z },
           targetRadius: 4.7,
-          knockoutSpeedMs: 22,
+          knockoutSpeedMs: CRANE_KNOCKOUT_SPEED_MS,
+          overdriveSpeedMs: CRANE_OVERDRIVE_SPEED_MS,
         });
       }
     } else {

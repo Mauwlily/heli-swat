@@ -16,6 +16,7 @@ interface BellySlot {
   fuseHaloMat: THREE.MeshBasicMaterial;
   fuseHitbox: THREE.Mesh;
   fuseLight: THREE.PointLight;
+  hitFlashTimer: number;
 }
 
 interface IncomingHeliRocket {
@@ -42,8 +43,9 @@ const SEARCHLIGHT_VERT = `
 const SEARCHLIGHT_FRAG = `
   varying vec2 vUv;
   void main() {
-    float fade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.0, 1.0 - vUv.y);
-    float alpha = pow(vUv.y, 1.65) * 0.14;
+    float ySafe = clamp(vUv.y, 1e-4, 1.0);
+    float fade = smoothstep(0.0, 0.25, ySafe) * smoothstep(1.0, 0.0, 1.0 - ySafe);
+    float alpha = pow(ySafe, 1.65) * 0.14;
     gl_FragColor = vec4(1.0, 0.86, 0.62, alpha * (0.65 + fade * 0.35));
   }
 `;
@@ -90,8 +92,11 @@ export class HelicopterBoss {
   private strobeWhiteMat: THREE.MeshBasicMaterial | null = null;
   private turbineGlowMats: THREE.MeshBasicMaterial[] = [];
 
-  private readonly laserLine: THREE.Line;
-  private readonly laserMat: THREE.LineBasicMaterial;
+  private readonly laserBeamMesh: THREE.Mesh;
+  private readonly laserMat: THREE.MeshBasicMaterial;
+  private readonly laserUpAxis = new THREE.Vector3(0, 1, 0);
+  private readonly laserTmpDir = new THREE.Vector3();
+  private readonly laserTmpQuat = new THREE.Quaternion();
   private spotlightCone!: THREE.Mesh;
   private readonly heliRockets: IncomingHeliRocket[] = [];
 
@@ -162,23 +167,22 @@ export class HelicopterBoss {
       envMapIntensity: 1.15,
     });
 
-    this.laserMat = new THREE.LineBasicMaterial({
-      color: 0xff2820,
+    this.laserMat = new THREE.MeshBasicMaterial({
+      color: 0xff3422,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
     });
-    const laserGeo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(),
-      new THREE.Vector3(),
-    ]);
-    this.laserLine = new THREE.Line(laserGeo, this.laserMat);
-    this.laserLine.visible = false;
+    const laserGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true);
+    this.laserBeamMesh = new THREE.Mesh(laserGeo, this.laserMat);
+    this.laserBeamMesh.visible = false;
 
     this.rebuildModel();
 
     this.root.position.copy(this.position);
     scene.add(this.root);
-    scene.add(this.laserLine);
+    scene.add(this.laserBeamMesh);
   }
 
   private registerHullMesh(mesh: THREE.Mesh, parent: THREE.Object3D = this.root): THREE.Mesh {
@@ -594,6 +598,7 @@ export class HelicopterBoss {
         fuseHaloMat,
         fuseHitbox: hitbox,
         fuseLight,
+        hitFlashTimer: 0,
       });
     });
   }
@@ -637,7 +642,7 @@ export class HelicopterBoss {
     this.currentYaw = 0;
     this.currentPitch = 0;
     this.currentRoll = 0;
-    this.laserLine.visible = false;
+    this.laserBeamMesh.visible = false;
 
     for (const r of this.heliRockets) {
       this.scene.remove(r.mesh);
@@ -684,11 +689,18 @@ export class HelicopterBoss {
     this.flinchTimer = 1.1;
     this.attackState = 'COOLDOWN';
     this.attackTimer = 2.6;
-    this.laserLine.visible = false;
+    this.laserBeamMesh.visible = false;
     this.effects.spawnExplosion(worldPos, 1.25);
     this.audio.playPlateDetach();
 
     return worldPos;
+  }
+
+  public triggerFuseHitFeedback(fuseIndex: number): void {
+    const slot = this.bellySlots[fuseIndex];
+    if (!slot) return;
+    slot.hitFlashTimer = 0.085;
+    this.flinchTimer = Math.max(this.flinchTimer, 0.24);
   }
 
   public markFusePopped(fuseIndex: number, isFinalFourth: boolean): THREE.Vector3 {
@@ -711,7 +723,7 @@ export class HelicopterBoss {
     if (isFinalFourth) {
       this.isWonky = true;
       this.attackState = 'COOLDOWN';
-      this.laserLine.visible = false;
+      this.laserBeamMesh.visible = false;
       this.spotlightCone.visible = false;
     }
 
@@ -754,7 +766,11 @@ export class HelicopterBoss {
   /**
    * Home-run knockout swat — triggers multi-stage structural breakup!
    */
-  public launchFromSwat(impulseDir: THREE.Vector3, impactSpeedMs: number): void {
+  public launchFromSwat(
+    impulseDir: THREE.Vector3,
+    impactSpeedMs: number,
+    isOverdrive = false
+  ): void {
     this.isCrashing = true;
     this.hasCrashed = false;
     this.hasCookedOff = false;
@@ -766,13 +782,20 @@ export class HelicopterBoss {
     this.didTailBreak = false;
     this.didSkidsBreak = false;
     this.groundBounced = false;
-    this.laserLine.visible = false;
+    this.laserBeamMesh.visible = false;
     this.spotlightCone.visible = false;
 
-    const launchSpeed = Math.max(38, Math.min(64, impactSpeedMs * 1.05));
+    const launchSpeed = isOverdrive
+      ? Math.max(52, Math.min(78, impactSpeedMs * 1.12))
+      : Math.max(38, Math.min(64, impactSpeedMs * 1.05));
     this.velocity.copy(impulseDir).multiplyScalar(launchSpeed);
-    this.velocity.y = Math.max(11, this.velocity.y + 9);
-    this.crashAngVel.set(4.8 + Math.random() * 2.2, 8.2 * (Math.random() > 0.5 ? 1 : -1), 5.6);
+    this.velocity.y = Math.max(isOverdrive ? 13.5 : 11, this.velocity.y + (isOverdrive ? 11 : 9));
+    const spinMult = isOverdrive ? 1.35 : 1.0;
+    this.crashAngVel.set(
+      (4.8 + Math.random() * 2.2) * spinMult,
+      8.2 * (Math.random() > 0.5 ? 1 : -1) * spinMult,
+      5.6 * spinMult
+    );
 
     // STAGE 1: Immediately shear off ALL 4 main rotor blades individually!
     const rotorWorld = new THREE.Vector3();
@@ -834,7 +857,8 @@ export class HelicopterBoss {
     allowAttacks: boolean,
     onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void,
     onAlert: (msg: string | null) => void,
-    onCrashImpact: (pos: THREE.Vector3) => void
+    onCrashImpact: (pos: THREE.Vector3) => void,
+    onExplosionNearPlayer?: (pos: THREE.Vector3, dist: number) => void
   ): void {
     // Animate nav/strobe lights
     if (this.navRedMat && this.navGreenMat && this.strobeWhiteMat) {
@@ -855,15 +879,30 @@ export class HelicopterBoss {
       this.smokeTimer = this.crashStage === 'SPINNING_DOWN' ? 0.032 : this.isWonky ? 0.065 : 0.14;
     }
 
-    // Update belly fuse glow & smoke
+    // Update belly fuse glow, 3D hit-flash & smoke
     for (let i = 0; i < this.bellySlots.length; i++) {
       const slot = this.bellySlots[i];
       const state = fuseStates[i];
+      if (slot.hitFlashTimer > 0) {
+        slot.hitFlashTimer = Math.max(0, slot.hitFlashTimer - dt);
+      }
       if (state === 'EXPOSED') {
         const pulse = 0.5 + 0.5 * Math.sin(timeSec * 12);
-        slot.fuseCoreMat.emissiveIntensity = 1.9 + pulse * 2.1;
-        slot.fuseHaloMat.opacity = 0.35 + pulse * 0.35;
-        slot.fuseLight.intensity = 5.5 + pulse * 4.5;
+        if (slot.hitFlashTimer > 0) {
+          slot.fuseCoreMat.color.setHex(0xfff4d8);
+          slot.fuseCoreMat.emissive.setHex(0xffd280);
+          slot.fuseCoreMat.emissiveIntensity = 7.5;
+          slot.fuseHaloMat.color.setHex(0xffe096);
+          slot.fuseHaloMat.opacity = 0.92;
+          slot.fuseLight.intensity = 18;
+        } else {
+          slot.fuseCoreMat.color.setHex(0xff281c);
+          slot.fuseCoreMat.emissive.setHex(0xff2014);
+          slot.fuseCoreMat.emissiveIntensity = 1.9 + pulse * 2.1;
+          slot.fuseHaloMat.color.setHex(0xff3b28);
+          slot.fuseHaloMat.opacity = 0.35 + pulse * 0.35;
+          slot.fuseLight.intensity = 5.5 + pulse * 4.5;
+        }
         if (emitSmokeNow && Math.random() < 0.4) {
           const wp = new THREE.Vector3();
           slot.fuseGroup.getWorldPosition(wp);
@@ -1078,7 +1117,7 @@ export class HelicopterBoss {
         }
       }
 
-      this.updateHeliRockets(dt, playerPos, onDamagePlayer);
+      this.updateHeliRockets(dt, playerPos, onDamagePlayer, onExplosionNearPlayer);
       return;
     }
 
@@ -1187,10 +1226,10 @@ export class HelicopterBoss {
     if (allowAttacks && !this.isWonky) {
       this.updateCombatAI(dt, playerPos, playerEyePos, world, onDamagePlayer, onAlert);
     } else {
-      this.laserLine.visible = false;
+      this.laserBeamMesh.visible = false;
     }
 
-    this.updateHeliRockets(dt, playerPos, onDamagePlayer);
+    this.updateHeliRockets(dt, playerPos, onDamagePlayer, onExplosionNearPlayer);
   }
 
   private updateCombatAI(
@@ -1204,7 +1243,7 @@ export class HelicopterBoss {
     this.attackTimer -= dt;
 
     if (this.attackState === 'COOLDOWN') {
-      this.laserLine.visible = false;
+      this.laserBeamMesh.visible = false;
       if (this.attackTimer <= 0) {
         const hasLOS = world.hasLineOfSight(this.position, playerEyePos);
         if (hasLOS && Math.random() < 0.65) {
@@ -1223,18 +1262,26 @@ export class HelicopterBoss {
     } else if (this.attackState === 'MINIGUN_WINDUP') {
       for (const b of this.minigunBarrels) b.rotation.z += dt * 18;
       const gunWorld = this.position.clone().add(new THREE.Vector3(0, -1.2, 0));
-      const posAttr = this.laserLine.geometry.getAttribute('position') as THREE.BufferAttribute;
-      posAttr.setXYZ(0, gunWorld.x, gunWorld.y, gunWorld.z);
-      posAttr.setXYZ(1, playerEyePos.x, playerEyePos.y - 0.3, playerEyePos.z);
-      posAttr.needsUpdate = true;
-      this.laserLine.visible = true;
-      this.laserMat.opacity = 0.45 + 0.5 * Math.sin(this.attackTimer * 35);
+      const targetPt = new THREE.Vector3(playerEyePos.x, playerEyePos.y - 0.3, playerEyePos.z);
+      this.laserTmpDir.subVectors(targetPt, gunWorld);
+      const beamLen = this.laserTmpDir.length();
+      if (beamLen > 0.2) {
+        const windupProgress = 1 - Math.max(0, Math.min(1, this.attackTimer / 0.95));
+        const radius = THREE.MathUtils.lerp(0.16, 0.045, windupProgress);
+        this.laserBeamMesh.position.addVectors(gunWorld, targetPt).multiplyScalar(0.5);
+        this.laserBeamMesh.scale.set(radius, beamLen, radius);
+        this.laserTmpQuat.setFromUnitVectors(this.laserUpAxis, this.laserTmpDir.normalize());
+        this.laserBeamMesh.quaternion.copy(this.laserTmpQuat);
+        this.laserBeamMesh.visible = true;
+        this.laserMat.color.setHex(windupProgress > 0.65 ? 0xff1e18 : 0xff7028);
+        this.laserMat.opacity = 0.48 + 0.45 * Math.sin(this.attackTimer * 40);
+      }
 
       if (this.attackTimer <= 0) {
         this.attackState = 'MINIGUN_FIRE';
         this.attackTimer = 2.1;
         this.minigunShotTimer = 0;
-        this.laserLine.visible = false;
+        this.laserBeamMesh.visible = false;
       }
     } else if (this.attackState === 'MINIGUN_FIRE') {
       for (const b of this.minigunBarrels) b.rotation.z += dt * 36;
@@ -1384,7 +1431,8 @@ export class HelicopterBoss {
   private updateHeliRockets(
     dt: number,
     playerPos: THREE.Vector3,
-    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void
+    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void,
+    onExplosionNearPlayer?: (pos: THREE.Vector3, dist: number) => void
   ): void {
     for (let i = this.heliRockets.length - 1; i >= 0; i--) {
       const r = this.heliRockets[i];
@@ -1412,6 +1460,9 @@ export class HelicopterBoss {
         this.heliRockets.splice(i, 1);
 
         const dist = Math.hypot(playerPos.x - r.targetPos.x, playerPos.z - r.targetPos.z);
+        if (dist < 18 && onExplosionNearPlayer) {
+          onExplosionNearPlayer(r.targetPos, dist);
+        }
         if (dist < 4.5 && playerPos.y < 3.5) {
           const dmg = Math.round(28 * (1 - dist / 5.2));
           onDamagePlayer(Math.max(10, dmg), r.targetPos);

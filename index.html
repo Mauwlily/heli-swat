@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IRON ROTOR — Dockyard Gunship Boss Fight</title>
+  </head>
+  <body>
+    <div id="game-root">
+      <canvas id="game-canvas"></canvas>
+
+      <!-- Damage Vignette & Directional Hit -->
+      <div id="damage-vignette"></div>
+      <div id="hit-flash"></div>
+      <div id="damage-arc" class="hidden"></div>
+
+      <!-- In-Game HUD -->
+      <div id="hud" class="hidden">
+        <!-- Top Boss & Objective Header -->
+        <div id="boss-panel">
+          <div class="boss-title-row">
+            <span class="boss-tag">HV-88 "IRON ROTOR"</span>
+            <span id="boss-status-badge" class="badge-armored">HEAVY ARMOR</span>
+          </div>
+          <div id="fuse-slots">
+            <div class="fuse-slot" data-index="0">
+              <div class="fuse-lamp"></div>
+              <span>FUSE 01</span>
+            </div>
+            <div class="fuse-slot" data-index="1">
+              <div class="fuse-lamp"></div>
+              <span>FUSE 02</span>
+            </div>
+            <div class="fuse-slot" data-index="2">
+              <div class="fuse-lamp"></div>
+              <span>FUSE 03</span>
+            </div>
+            <div class="fuse-slot" data-index="3">
+              <div class="fuse-lamp"></div>
+              <span>FUSE 04</span>
+            </div>
+          </div>
+          <div id="objective-banner">REACH A MOUNTED ROCKET LAUNCHER</div>
+        </div>
+
+        <!-- Warning Banner (Incoming Missiles / Minigun / Grazing Hit) -->
+        <div id="alert-banner" class="hidden"></div>
+
+        <!-- 3D Projected Waypoints Layer -->
+        <div id="waypoints-layer"></div>
+
+        <!-- Center Reticle (Carbine) -->
+        <div id="crosshair">
+          <div class="ch-line ch-top"></div>
+          <div class="ch-line ch-bottom"></div>
+          <div class="ch-line ch-left"></div>
+          <div class="ch-line ch-right"></div>
+          <div class="ch-dot"></div>
+        </div>
+
+        <!-- Hitmarker -->
+        <div id="hitmarker" class="hidden">
+          <div class="hm-diag hm-1"></div>
+          <div class="hm-diag hm-2"></div>
+          <div class="hm-diag hm-3"></div>
+          <div class="hm-diag hm-4"></div>
+          <span id="hitmarker-label"></span>
+        </div>
+
+        <!-- Rocket Launcher Sight & Lock-On Reticle -->
+        <div id="launcher-hud" class="hidden">
+          <div class="launcher-frame">
+            <div class="launcher-corner tl"></div>
+            <div class="launcher-corner tr"></div>
+            <div class="launcher-corner bl"></div>
+            <div class="launcher-corner br"></div>
+            <div class="launcher-title">AA-44 MOUNTED ROCKET POD</div>
+            <div id="lock-status-text">TRACK HELICOPTER TO LOCK</div>
+            <div class="launcher-controls">[LMB] FIRE ROCKET &nbsp;|&nbsp; [E] DISMOUNT</div>
+          </div>
+          <div id="lock-diamond" class="hidden">
+            <div class="lock-box"></div>
+            <div id="lock-pct">0%</div>
+          </div>
+        </div>
+
+        <!-- Tower Crane Cab HUD -->
+        <div id="crane-hud" class="hidden">
+          <div class="crane-top-hint">
+            <div class="crane-mode-title">TOWER CRANE CAB — BOOM OVERDRIVE</div>
+            <div class="crane-controls">
+              <span>[A / D or MOUSE] SLEW BOOM</span>
+              <span>[HOLD LMB] CHARGE OVERDRIVE</span>
+              <span>[RELEASE LMB] POWER SWAT!</span>
+              <span>[RMB] REVERSE WHIP</span>
+            </div>
+          </div>
+          <div class="crane-gauge-wrap">
+            <div class="crane-gauge-labels">
+              <span>HYDRAULIC TORQUE</span>
+              <span id="crane-charge-pct">0%</span>
+            </div>
+            <div class="crane-gauge-track">
+              <div id="crane-charge-fill"></div>
+            </div>
+            <div id="crane-range-hint">WAIT FOR THE WONKY HELI TO DRIFT INTO BOOM RANGE!</div>
+          </div>
+        </div>
+
+        <!-- Interact Prompt -->
+        <div id="interact-prompt" class="hidden">
+          <span class="key-cap">E</span>
+          <span id="interact-label">MOUNT ROCKET LAUNCHER</span>
+        </div>
+
+        <!-- Bottom Left: Health & Shield -->
+        <div id="vitals-panel">
+          <div class="vital-row">
+            <span class="vital-label">SHIELD</span>
+            <div class="vital-track shield-track">
+              <div id="shield-fill"></div>
+            </div>
+            <span id="shield-val" class="vital-num">50</span>
+          </div>
+          <div class="vital-row">
+            <span class="vital-label">HEALTH</span>
+            <div class="vital-track health-track">
+              <div id="health-fill"></div>
+            </div>
+            <span id="health-val" class="vital-num">100</span>
+          </div>
+        </div>
+
+        <!-- Bottom Right: Weapon / Ammo -->
+        <div id="weapon-panel">
+          <div id="weapon-name">M41 CARBINE</div>
+          <div class="ammo-row">
+            <span id="ammo-mag">30</span>
+            <span class="ammo-sep">/</span>
+            <span id="ammo-cap">30</span>
+          </div>
+          <div id="reload-hint" class="hidden">RELOADING...</div>
+          <div class="controls-mini">[RMB] ADS &nbsp; [SHIFT] SPRINT &nbsp; [C] CROUCH &nbsp; [R] RELOAD</div>
+        </div>
+      </div>
+
+      <!-- Title Overlay -->
+      <div id="title-screen" class="overlay-screen">
+        <div class="overlay-card">
+          <div class="eyebrow">DOCKYARD SECTOR 09 // SUNSET INTERCEPT</div>
+          <h1>IRON ROTOR</h1>
+          <p class="subtitle">
+            An ultra-armored gunship has locked down the dockyard. Your rifle bounces off its hull.
+            Use all <strong>4 mounted rocket launchers</strong> to blast off its belly armor plates,
+            shoot the exposed <strong>red fuses</strong>, then climb the <strong>central tower crane</strong>
+            and swat the crippled helicopter out of the sky.
+          </p>
+          <div class="briefing-grid">
+            <div class="brief-item">
+              <strong>01. SURVIVE &amp; MOUNT</strong>
+              <span>Use shipping containers for cover. Reach a launcher and press <kbd>E</kbd>.</span>
+            </div>
+            <div class="brief-item">
+              <strong>02. BREACH &amp; POP</strong>
+              <span>Lock on and fire to shed a belly plate. ADS (<kbd>RMB</kbd>) and shoot the glowing red fuse.</span>
+            </div>
+            <div class="brief-item">
+              <strong>03. SWAT IT DOWN</strong>
+              <span>After 4 fuses pop, climb the central crane, charge (<kbd>HOLD LMB</kbd>), and release to smash it!</span>
+            </div>
+          </div>
+          <button id="btn-start" class="primary-btn">DEPLOY TO DOCKYARD</button>
+          <div class="footnote">WASD Move &bull; Shift Sprint &bull; Space Jump &bull; LMB Fire / Charge &bull; RMB ADS &bull; E Interact</div>
+        </div>
+      </div>
+
+      <!-- Pause Overlay -->
+      <div id="pause-screen" class="overlay-screen hidden">
+        <div class="overlay-card compact">
+          <div class="eyebrow">COMBAT PAUSED</div>
+          <h2>HOLDING POSITION</h2>
+          <div class="btn-row">
+            <button id="btn-resume" class="primary-btn">RESUME</button>
+            <button id="btn-restart-pause" class="secondary-btn">RESTART</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Victory Overlay -->
+      <div id="victory-screen" class="overlay-screen hidden">
+        <div class="overlay-card">
+          <div class="eyebrow victory-eyebrow">TARGET DESTROYED // DOCKYARD SECURED</div>
+          <h1 class="victory-title">GUNSHIP SWATTED!</h1>
+          <p class="subtitle">Direct steel-boom knockout. The HV-88 Iron Rotor is scrap metal.</p>
+          <div class="stats-grid">
+            <div class="stat-box">
+              <span class="stat-label">CLEAR TIME</span>
+              <strong id="stat-time">00:00</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">SWAT IMPACT SPEED</span>
+              <strong id="stat-swat">0 km/h</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">FUSES POPPED</span>
+              <strong id="stat-fuses">4 / 4</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">FUSE ACCURACY</span>
+              <strong id="stat-acc">0%</strong>
+            </div>
+          </div>
+          <button id="btn-play-again" class="primary-btn">PLAY AGAIN</button>
+        </div>
+      </div>
+
+      <!-- Defeat Overlay -->
+      <div id="defeat-screen" class="overlay-screen hidden">
+        <div class="overlay-card compact">
+          <div class="eyebrow defeat-eyebrow">SIGNAL LOST</div>
+          <h1 class="defeat-title">YOU WERE GUNNED DOWN</h1>
+          <p class="subtitle">Stay behind shipping containers during minigun strafes and watch for red rocket drop rings.</p>
+          <button id="btn-retry" class="primary-btn">RETRY MISSION</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

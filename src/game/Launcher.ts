@@ -13,6 +13,7 @@ export interface MountedLauncherUnit {
   turretYawGroup: THREE.Group;
   turretPitchGroup: THREE.Group;
   beaconBeam: THREE.Mesh;
+  beaconRing: THREE.Mesh;
   beaconLight: THREE.PointLight;
   muzzlePoint: THREE.Object3D;
 }
@@ -38,6 +39,7 @@ export class LauncherManager {
   private activeRocket: PlayerGuidedRocket | null = null;
 
   private readonly scene: THREE.Scene;
+  private readonly textures: DockyardTextures;
   private readonly effects: EffectsManager;
   private readonly audio: AudioEngine;
 
@@ -49,6 +51,7 @@ export class LauncherManager {
     audio: AudioEngine
   ) {
     this.scene = scene;
+    this.textures = textures;
     this.effects = effects;
     this.audio = audio;
 
@@ -62,27 +65,47 @@ export class LauncherManager {
     root.position.copy(site.position);
 
     const metalDark = new THREE.MeshStandardMaterial({
-      color: 0x2a313b,
-      metalness: 0.7,
-      roughness: 0.38,
+      color: 0x262d38,
+      metalness: 0.78,
+      roughness: 0.32,
+      envMapIntensity: 1.2,
     });
     const oliveMat = new THREE.MeshStandardMaterial({
-      color: 0x4b5b43,
-      metalness: 0.38,
-      roughness: 0.55,
+      color: 0x4c5d43,
+      metalness: 0.42,
+      roughness: 0.5,
+      envMapIntensity: 0.9,
     });
     const hazardMat = new THREE.MeshStandardMaterial({
-      map: textures.hazard,
-      roughness: 0.5,
+      map: textures.hazard.map,
+      bumpMap: textures.hazard.bumpMap,
+      bumpScale: 0.04,
+      roughnessMap: textures.hazard.roughnessMap,
+      roughness: 1.0,
     });
 
+    // Hydraulic outrigger tripod legs
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2 + Math.PI / 4;
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.24, 1.55), metalDark);
+      leg.position.set(Math.sin(a) * 1.15, 0.24, Math.cos(a) * 1.15);
+      leg.rotation.y = a;
+      leg.rotation.x = 0.26;
+      leg.castShadow = true;
+      root.add(leg);
+
+      const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.3, 0.14, 8), hazardMat);
+      foot.position.set(Math.sin(a) * 1.72, 0.07, Math.cos(a) * 1.72);
+      root.add(foot);
+    }
+
     // Pedestal base
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.15, 0.95, 10), metalDark);
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.86, 1.18, 0.95, 12), metalDark);
     base.position.y = 0.48;
     base.castShadow = true;
     root.add(base);
 
-    const trimRing = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.92, 0.16, 10), hazardMat);
+    const trimRing = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.16, 12), hazardMat);
     trimRing.position.y = 0.95;
     root.add(trimRing);
 
@@ -90,51 +113,84 @@ export class LauncherManager {
     turretYawGroup.position.y = 1.38;
     root.add(turretYawGroup);
 
-    // Swivel yoke
-    const yoke = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.55, 0.55), metalDark);
+    const yoke = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.56, 0.58), metalDark);
     turretYawGroup.add(yoke);
 
+    // Side ammo canister box
+    const ammoBox = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.42, 0.72), oliveMat);
+    ammoBox.position.set(-0.68, -0.05, 0.18);
+    turretYawGroup.add(ammoBox);
+
     const turretPitchGroup = new THREE.Group();
-    turretPitchGroup.position.y = 0.25;
+    turretPitchGroup.position.y = 0.26;
     turretYawGroup.add(turretPitchGroup);
 
-    // Twin heavy anti-air rocket tubes
-    for (const sx of [-0.36, 0.36]) {
-      const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 2.3, 12), oliveMat);
+    // Twin heavy anti-air rocket tubes with rear blast collars
+    for (const sx of [-0.38, 0.38]) {
+      const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 2.38, 12), oliveMat);
       tube.rotation.x = Math.PI / 2;
       tube.position.set(sx, 0, -0.35);
       tube.castShadow = true;
       turretPitchGroup.add(tube);
 
-      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.14, 12), hazardMat);
-      rim.rotation.x = Math.PI / 2;
-      rim.position.set(sx, 0, -1.48);
-      turretPitchGroup.add(rim);
+      const frontRim = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.14, 12), hazardMat);
+      frontRim.rotation.x = Math.PI / 2;
+      frontRim.position.set(sx, 0, -1.52);
+      turretPitchGroup.add(frontRim);
+
+      const rearBell = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.29, 0.28, 12), metalDark);
+      rearBell.rotation.x = Math.PI / 2;
+      rearBell.position.set(sx, 0, 0.88);
+      turretPitchGroup.add(rearBell);
     }
 
-    // Center optical lock sight
-    const optic = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.32, 0.65), metalDark);
-    optic.position.set(0, 0.36, -0.2);
+    // Center optical lock sight with glowing green lens
+    const optic = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.34, 0.7), metalDark);
+    optic.position.set(0, 0.38, -0.2);
     turretPitchGroup.add(optic);
 
+    const opticLens = new THREE.Mesh(
+      new THREE.CircleGeometry(0.11, 12),
+      new THREE.MeshBasicMaterial({ color: 0x52ffaa })
+    );
+    opticLens.rotation.y = Math.PI;
+    opticLens.position.set(0, 0.38, -0.56);
+    turretPitchGroup.add(opticLens);
+
     const muzzlePoint = new THREE.Object3D();
-    muzzlePoint.position.set(0, 0, -1.65);
+    muzzlePoint.position.set(0, 0, -1.72);
     turretPitchGroup.add(muzzlePoint);
 
-    // Tall translucent status beacon beam so player can spot ready launchers across the yard
-    const beamGeo = new THREE.CylinderGeometry(0.28, 0.68, 22, 12, 1, true);
+    // Tall translucent additive beacon beam & pulsing ground ring
+    const beamGeo = new THREE.CylinderGeometry(0.24, 0.75, 24, 14, 1, true);
     const beamMat = new THREE.MeshBasicMaterial({
       color: 0x45f29b,
       transparent: true,
-      opacity: 0.22,
+      opacity: 0.2,
       side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const beaconBeam = new THREE.Mesh(beamGeo, beamMat);
-    beaconBeam.position.y = 11.2;
+    beaconBeam.position.y = 12.2;
     root.add(beaconBeam);
 
-    const beaconLight = new THREE.PointLight(0x45f29b, 2.6, 12);
+    const beaconRing = new THREE.Mesh(
+      new THREE.RingGeometry(2.1, 2.55, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x45f29b,
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    beaconRing.rotation.x = -Math.PI / 2;
+    beaconRing.position.y = 0.08;
+    root.add(beaconRing);
+
+    const beaconLight = new THREE.PointLight(0x45f29b, 4.2, 16);
     beaconLight.position.y = 2.6;
     root.add(beaconLight);
 
@@ -149,6 +205,7 @@ export class LauncherManager {
       turretYawGroup,
       turretPitchGroup,
       beaconBeam,
+      beaconRing,
       beaconLight,
       muzzlePoint,
     };
@@ -165,7 +222,8 @@ export class LauncherManager {
     for (const u of this.units) {
       u.used = false;
       u.beaconBeam.visible = true;
-      u.beaconLight.intensity = 2.6;
+      u.beaconRing.visible = true;
+      u.beaconLight.intensity = 4.2;
       u.turretYawGroup.rotation.y = 0;
       u.turretPitchGroup.rotation.x = 0.25;
     }
@@ -190,7 +248,6 @@ export class LauncherManager {
     this.lockProgress = 0;
     this.reloadCooldown = 0;
 
-    // Pre-aim roughly toward the helicopter so mounting feels snappy and intuitive
     const toHeli = heliPos.clone().sub(unit.position);
     this.yaw = Math.atan2(-toHeli.x, -toHeli.z);
     const horiz = Math.hypot(toHeli.x, toHeli.z);
@@ -218,32 +275,37 @@ export class LauncherManager {
     const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
     const homing = this.lockProgress >= 0.85;
 
-    // Create heavy glowing rocket projectile
     const mesh = new THREE.Group();
     const body = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.16, 0.18, 1.6, 10),
-      new THREE.MeshStandardMaterial({ color: 0xdfe6ef, metalness: 0.5, roughness: 0.35 })
+      new THREE.CylinderGeometry(0.16, 0.18, 1.65, 10),
+      new THREE.MeshStandardMaterial({ color: 0xe6edf5, metalness: 0.55, roughness: 0.3 })
     );
     body.rotation.x = Math.PI / 2;
     mesh.add(body);
 
     const nose = new THREE.Mesh(
-      new THREE.ConeGeometry(0.16, 0.45, 10),
-      new THREE.MeshStandardMaterial({ color: 0xff3b28, emissive: 0xff2818, emissiveIntensity: 0.6 })
+      new THREE.ConeGeometry(0.16, 0.48, 10),
+      new THREE.MeshStandardMaterial({ color: 0xff3b28, emissive: 0xff2818, emissiveIntensity: 1.2 })
     );
     nose.rotation.x = -Math.PI / 2;
-    nose.position.z = -1.0;
+    nose.position.z = -1.04;
     mesh.add(nose);
 
-    const exhaust = new THREE.Mesh(
-      new THREE.SphereGeometry(0.32, 8, 8),
-      new THREE.MeshBasicMaterial({ color: 0xffbb44 })
+    const exhaustSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.textures.sprites.flare,
+        color: 0xffbb52,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
     );
-    exhaust.position.z = 0.9;
-    mesh.add(exhaust);
+    exhaustSprite.position.z = 0.96;
+    exhaustSprite.scale.setScalar(2.4);
+    mesh.add(exhaustSprite);
 
-    const light = new THREE.PointLight(0xff9a2e, 4, 16);
-    light.position.z = 1.0;
+    const light = new THREE.PointLight(0xff9a2e, 10, 22);
+    light.position.z = 1.1;
     mesh.add(light);
 
     mesh.position.copy(startPos);
@@ -260,8 +322,10 @@ export class LauncherManager {
 
     this.reloadCooldown = 2.0;
     this.audio.playRocketLaunch();
-    this.effects.spawnSparks(startPos, 14, 0xffc65c, 10);
-    this.effects.spawnSmoke(startPos, 0xd8dce4, 0.9, 1.8, 1.0);
+    this.effects.spawnFlashLight(startPos, 0xffaa38, 14, 0.25, 22);
+    this.effects.spawnMuzzleFlare(startPos, 2.2, 0xffb84a, 0.14);
+    this.effects.spawnSparks(startPos, 20, 0xffc85c, 13);
+    this.effects.spawnSmoke(startPos, 0xd8dce4, 1.8, 2.2, 1.35, false);
     return true;
   }
 
@@ -274,15 +338,18 @@ export class LauncherManager {
     shakeOffset: THREE.Vector3,
     onRocketHitHeli: (launcher: MountedLauncherUnit) => void
   ): void {
-    // Animate unused launcher beacons
     for (const u of this.units) {
       const active = !u.used && showBeacons;
       u.beaconBeam.visible = active;
-      u.beaconLight.intensity = active ? 2.2 + Math.sin(timeSec * 4.5) * 0.8 : 0;
+      u.beaconRing.visible = active;
+      if (active) {
+        u.beaconRing.scale.setScalar(1.0 + Math.sin(timeSec * 4.5) * 0.12);
+      }
+      u.beaconLight.intensity = active ? 3.8 + Math.sin(timeSec * 4.5) * 1.2 : 0;
 
       if (u.used && Math.random() < dt * 4.5) {
         const sp = u.position.clone().add(new THREE.Vector3(0, 1.8, 0));
-        this.effects.spawnSmoke(sp, 0x2c3038, 0.48, 1.5, 1.1);
+        this.effects.spawnSmoke(sp, 0x2c3038, 0.95, 1.6, 1.3, false);
       }
     }
 
@@ -290,7 +357,6 @@ export class LauncherManager {
       this.reloadCooldown = Math.max(0, this.reloadCooldown - dt);
     }
 
-    // Update mounted turret camera & lock-on tracking
     if (this.mountedUnit) {
       this.mountedUnit.turretYawGroup.rotation.y = this.yaw;
       this.mountedUnit.turretPitchGroup.rotation.x = this.pitch;
@@ -308,7 +374,6 @@ export class LauncherManager {
       camera.rotation.x = this.pitch;
       camera.rotation.z = 0;
 
-      // Compute angle between aim forward and helicopter
       const aimDir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
       const toHeli = heliPos.clone().sub(camera.position).normalize();
       const dot = aimDir.dot(toHeli);
@@ -331,33 +396,30 @@ export class LauncherManager {
       }
     }
 
-    // Update active player rocket in flight
     if (this.activeRocket) {
       const r = this.activeRocket;
       r.life -= dt;
 
       if (r.homing) {
         const desiredDir = heliPos.clone().add(new THREE.Vector3(0, -0.8, 0)).sub(r.position).normalize();
-        const speed = 64;
-        r.velocity.lerp(desiredDir.multiplyScalar(speed), Math.min(1, dt * 10.5));
+        r.velocity.lerp(desiredDir.multiplyScalar(64), Math.min(1, dt * 10.5));
       }
 
       r.position.addScaledVector(r.velocity, dt);
       r.mesh.position.copy(r.position);
       r.mesh.lookAt(r.position.clone().add(r.velocity));
 
-      // Dense rocket exhaust smoke trail
-      this.effects.spawnSmoke(r.position, 0xe8edf5, 0.55, 0.5, 0.75);
-      if (Math.random() < 0.6) {
-        this.effects.spawnSparks(r.position, 2, 0xff9b32, 6);
+      this.effects.spawnSmoke(r.position, 0xe8edf5, 1.35, 0.5, 0.95, false);
+      if (Math.random() < 0.7) {
+        this.effects.spawnSmoke(r.position, 0xff8c28, 0.85, 0.3, 0.22, true);
       }
 
       const distToHeli = r.position.distanceTo(heliPos);
       if (distToHeli < 5.0) {
-        // DIRECT HIT!
         const hitLauncher = r.sourceLauncher;
         hitLauncher.used = true;
         hitLauncher.beaconBeam.visible = false;
+        hitLauncher.beaconRing.visible = false;
         hitLauncher.beaconLight.intensity = 0;
 
         this.scene.remove(r.mesh);
@@ -365,7 +427,7 @@ export class LauncherManager {
         this.dismount();
         onRocketHitHeli(hitLauncher);
       } else if (r.life <= 0 || r.position.y <= 0.2) {
-        this.effects.spawnExplosion(r.position, 0.9);
+        this.effects.spawnExplosion(r.position, 1.1);
         this.scene.remove(r.mesh);
         this.activeRocket = null;
       }

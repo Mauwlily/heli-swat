@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { AudioEngine } from './AudioEngine';
 import { EffectsManager } from './Effects';
 import { GameHUD } from './HUD';
@@ -14,8 +18,11 @@ import type { GamePhase, RunStats, WaypointItem } from './types';
 export class IronRotorGame {
   private readonly canvas: HTMLCanvasElement;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly composer: EffectComposer;
+  private readonly bloomPass: UnrealBloomPass;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
+  private envRT: THREE.WebGLRenderTarget | null = null;
 
   private readonly audio = new AudioEngine();
   private readonly effects: EffectsManager;
@@ -54,16 +61,18 @@ export class IronRotorGame {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.06;
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.1, 480);
+    this.camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.1, 520);
     this.scene.add(this.camera);
 
     const textures = createDockyardTextures();
-    this.effects = new EffectsManager(this.scene);
+    this.effects = new EffectsManager(this.scene, textures.sprites);
     this.world = new DockyardWorld(this.scene, textures);
-    this.player = new PlayerController(this.camera, this.audio);
+    this.bakeSunsetEnvironment();
+
+    this.player = new PlayerController(this.camera, this.audio, textures, this.effects);
     this.heli = new HelicopterBoss(this.scene, textures, this.effects, this.audio);
     this.launchers = new LauncherManager(
       this.scene,
@@ -72,7 +81,19 @@ export class IronRotorGame {
       this.effects,
       this.audio
     );
-    this.crane = new TowerCrane(this.scene, textures, this.audio);
+    this.crane = new TowerCrane(this.scene, textures, this.audio, this.effects);
+
+    // Post-processing pipeline: Render -> Selective UnrealBloom -> ACES Output
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      0.46,
+      0.38,
+      0.94
+    );
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
 
     this.bindEvents();
     this.hud.showScreen('TITLE');
@@ -80,11 +101,31 @@ export class IronRotorGame {
     this.loop(this.lastFrameMs);
   }
 
+  private bakeSunsetEnvironment(): void {
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    pmrem.compileEquirectangularShader();
+    const envScene = new THREE.Scene();
+    const skyClone = new THREE.Mesh(
+      new THREE.SphereGeometry(50, 24, 16),
+      this.world.skyMaterial.clone()
+    );
+    envScene.add(skyClone);
+    this.envRT = pmrem.fromScene(envScene, 0.03);
+    this.scene.environment = this.envRT.texture;
+    skyClone.geometry.dispose();
+    (skyClone.material as THREE.Material).dispose();
+    pmrem.dispose();
+  }
+
   private bindEvents(): void {
     window.addEventListener('resize', () => {
-      this.camera.aspect = window.innerWidth / window.innerHeight;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
-      this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.renderer.setSize(w, h);
+      this.composer.setSize(w, h);
+      this.bloomPass.resolution.set(w, h);
     });
 
     window.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -113,6 +154,10 @@ export class IronRotorGame {
     });
 
     window.addEventListener('mousedown', (e) => {
+      if (this.phase === 'CRASH_CINEMATIC' && this.heli.hasCrashed && !this.isPaused) {
+        this.finishVictory();
+        return;
+      }
       if (document.pointerLockElement !== this.canvas || this.isPaused) return;
       if (this.phase === 'MOUNTED_LAUNCHER' && e.button === 0) {
         if (this.launchers.tryFire(this.camera)) {
@@ -138,6 +183,11 @@ export class IronRotorGame {
 
     window.addEventListener('keydown', (e) => {
       if (this.isPaused || !this.isActiveGameplayPhase()) return;
+
+      if (this.phase === 'CRASH_CINEMATIC' && this.heli.hasCrashed && e.code === 'Space') {
+        this.finishVictory();
+        return;
+      }
 
       if (e.code === 'KeyE') {
         this.handleInteract();
@@ -217,6 +267,7 @@ export class IronRotorGame {
     this.phase = 'COMBAT_SEEK';
     this.player.setWeaponVisible(true);
     this.hud.showAlert(null);
+    this.hud.setSkipHintVisible(false);
     this.hud.showScreen('PLAYING');
     this.requestPointerLockSafe();
   }
@@ -245,6 +296,15 @@ export class IronRotorGame {
     if (document.pointerLockElement) {
       document.exitPointerLock();
     }
+  }
+
+  private finishVictory(): void {
+    if (this.phase === 'VICTORY') return;
+    this.phase = 'VICTORY';
+    this.exitPointerLockSafe();
+    this.audio.updateRotor(100, false, false, this.elapsedTime);
+    this.hud.setSkipHintVisible(false);
+    this.hud.showScreen('VICTORY', this.stats);
   }
 
   private handleInteract(): void {
@@ -459,10 +519,10 @@ export class IronRotorGame {
       this.world.setCraneStairsHighlighted(this.phase === 'HELI_WONKY', this.elapsedTime);
 
       if (this.phase === 'TITLE') {
-        // Dramatic cinematic orbit around the sunset dockyard & gunship
-        const angle = this.elapsedTime * 0.14;
-        this.camera.position.set(Math.cos(angle) * 58, 22, Math.sin(angle) * 58);
-        this.camera.lookAt(0, 14, 0);
+        // Sweeping hero orbit framing sunset harbor water, distant cranes, gunship & crane boom
+        const angle = this.elapsedTime * 0.13 + 0.55;
+        this.camera.position.set(Math.cos(angle) * 62, 18.5 + Math.sin(this.elapsedTime * 0.25) * 2.5, Math.sin(angle) * 62);
+        this.camera.lookAt(0, 14, -8);
         this.player.setWeaponVisible(false);
         this.heli.update(
           dt,
@@ -538,9 +598,11 @@ export class IronRotorGame {
           (msg) => this.hud.showAlert(msg, false, 0),
           () => {
             // Helicopter slammed into the dockyard after being swatted!
-            this.screenShake = Math.max(this.screenShake, 1.35);
-            this.hud.triggerImpactFlash(0.95);
-            this.crashPostTimer = 2.2;
+            this.screenShake = Math.max(this.screenShake, 1.85);
+            this.hud.triggerImpactFlash(1.0);
+            this.hud.triggerChromaticSlam(0.9);
+            this.hud.setSkipHintVisible(true);
+            this.crashPostTimer = 3.8;
           }
         );
 
@@ -570,15 +632,17 @@ export class IronRotorGame {
           if (swatHit.isKnockout) {
             // HOME-RUN KNOCKOUT SWAT!!
             this.stats.peakSwatKmh = Math.max(this.stats.peakSwatKmh, swatHit.impactSpeedKmh);
-            this.hitstopTimer = 0.135;
-            this.screenShake = 1.65;
-            this.hud.triggerImpactFlash(0.85);
+            this.hitstopTimer = 0.14;
+            this.screenShake = 1.95;
+            this.hud.triggerImpactFlash(0.92);
+            this.hud.triggerChromaticSlam(1.0);
+            this.crane.triggerImpactRecoil();
             this.effects.spawnSwatImpact(hitPos, impDir);
             this.audio.playCraneSwat(true);
             this.audio.updateCraneAudio(false, 0, 0);
             this.heli.launchFromSwat(impDir, swatHit.impactSpeedMs);
             this.phase = 'CRASH_CINEMATIC';
-            this.hud.showAlert(`MEGA SWAT! ${Math.round(swatHit.impactSpeedKmh)} KM/H IMPACT!`, true, 3.0);
+            this.hud.showAlert(`MEGA SWAT! ${Math.round(swatHit.impactSpeedKmh)} KM/H IMPACT!`, true, 3.2);
           } else {
             // Weak graze — knock back with sparks & coach player to charge overdrive!
             this.screenShake = Math.max(this.screenShake, 0.55);
@@ -589,24 +653,23 @@ export class IronRotorGame {
           }
         }
 
-        // 5. Crash Cinematic Camera Tracking -> Victory
+        // 5. Crash Cinematic Camera Tracking -> Multi-stage destruction -> Victory
         if (this.phase === 'CRASH_CINEMATIC') {
-          // Stay perched in the dramatic crane cab vantage and track the burning spiraling heli!
           const cabVantage = new THREE.Vector3(2.15, 0.85, -1.25).applyMatrix4(
             this.crane.turntable.matrixWorld
           );
           this.camera.position.copy(cabVantage).add(shakeOffset);
           this.camera.lookAt(this.heli.position);
-          this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, 64, Math.min(1, rawDt * 4));
+          const targetFov = this.heli.hasCrashed ? 56 : 70;
+          this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, rawDt * 3.5));
           this.camera.updateProjectionMatrix();
 
           if (this.heli.hasCrashed) {
             this.crashPostTimer -= rawDt;
-            if (this.crashPostTimer <= 0) {
-              this.phase = 'VICTORY';
-              this.exitPointerLockSafe();
-              this.audio.updateRotor(100, false, false, this.elapsedTime);
-              this.hud.showScreen('VICTORY', this.stats);
+            if (this.crashPostTimer <= 0 && this.heli.hasCookedOff) {
+              this.finishVictory();
+            } else if (this.crashPostTimer <= -1.2) {
+              this.finishVictory();
             }
           }
         }
@@ -643,11 +706,12 @@ export class IronRotorGame {
       this.effects.update(dt);
     }
 
-    this.renderer.render(this.scene, this.camera);
+    this.composer.render();
   };
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
+    this.envRT?.dispose();
     this.renderer.dispose();
   }
 }

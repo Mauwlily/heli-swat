@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import type { AudioEngine } from './AudioEngine';
+import type { EffectsManager } from './Effects';
+import type { DockyardTextures } from './Textures';
 import type { DockyardWorld } from './World';
 
 export interface PlayerShotResult {
@@ -38,62 +40,99 @@ export class PlayerController {
   private walkBobTime = 0;
   private recoilKick = 0;
   private muzzleFlashTimer = 0;
-  private muzzleMesh: THREE.Mesh;
-  private muzzleLight: THREE.PointLight;
+  private muzzleSprite!: THREE.Sprite;
+  private muzzleLight!: THREE.PointLight;
   private muzzleTip = new THREE.Object3D();
+  private ejectionPort = new THREE.Object3D();
 
   public lastDamageYawOffset = 0;
   public damageIndicatorTimer = 0;
 
   private readonly audio: AudioEngine;
+  private readonly effects: EffectsManager;
+  private readonly brassMat = new THREE.MeshStandardMaterial({
+    color: 0xe8b848,
+    metalness: 0.9,
+    roughness: 0.24,
+  });
+  private readonly casingGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.048, 6);
 
-  constructor(camera: THREE.PerspectiveCamera, audio: AudioEngine) {
+  constructor(
+    camera: THREE.PerspectiveCamera,
+    audio: AudioEngine,
+    textures: DockyardTextures,
+    effects: EffectsManager
+  ) {
     this.camera = camera;
     this.audio = audio;
+    this.effects = effects;
 
-    const { muzzleMesh, muzzleLight } = this.buildCarbineViewmodel();
-    this.muzzleMesh = muzzleMesh;
+    const { muzzleSprite, muzzleLight } = this.buildCarbineViewmodel(textures);
+    this.muzzleSprite = muzzleSprite;
     this.muzzleLight = muzzleLight;
     this.camera.add(this.weaponGroup);
   }
 
-  private buildCarbineViewmodel(): { muzzleMesh: THREE.Mesh; muzzleLight: THREE.PointLight } {
+  private buildCarbineViewmodel(textures: DockyardTextures): {
+    muzzleSprite: THREE.Sprite;
+    muzzleLight: THREE.PointLight;
+  } {
     const gunmetal = new THREE.MeshStandardMaterial({
-      color: 0x475263,
-      metalness: 0.62,
-      roughness: 0.36,
+      color: 0x485466,
+      metalness: 0.72,
+      roughness: 0.3,
+      envMapIntensity: 1.25,
     });
     const polymer = new THREE.MeshStandardMaterial({
-      color: 0x2c323e,
-      metalness: 0.22,
-      roughness: 0.68,
+      color: 0x262c36,
+      metalness: 0.25,
+      roughness: 0.65,
     });
     const accent = new THREE.MeshStandardMaterial({
-      color: 0xd97d22,
-      metalness: 0.4,
-      roughness: 0.45,
+      color: 0xe08222,
+      metalness: 0.45,
+      roughness: 0.38,
     });
 
-    // Upper receiver
+    // Upper receiver & buffer tube stock
     const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.105, 0.42), gunmetal);
     receiver.position.set(0, 0, -0.04);
     this.weaponGroup.add(receiver);
 
-    // Handguard
-    const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.082, 0.28), polymer);
-    handguard.position.set(0, -0.004, -0.36);
+    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.09, 0.22), polymer);
+    stock.position.set(0, -0.018, 0.26);
+    this.weaponGroup.add(stock);
+
+    // Top Picatinny rail
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.014, 0.56), gunmetal);
+    rail.position.set(0, 0.058, -0.18);
+    this.weaponGroup.add(rail);
+
+    // Handguard + angled foregrip
+    const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.082, 0.3), polymer);
+    handguard.position.set(0, -0.004, -0.37);
     this.weaponGroup.add(handguard);
 
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.078, 0.055), polymer);
+    grip.position.set(0, -0.068, -0.34);
+    grip.rotation.x = 0.35;
+    this.weaponGroup.add(grip);
+
     // Side tactical orange stripe
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.018, 0.14), accent);
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.018, 0.15), accent);
     stripe.position.set(0, 0.015, -0.08);
     this.weaponGroup.add(stripe);
 
     // Barrel + muzzle brake
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, 0.22, 8), gunmetal);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, 0.24, 8), gunmetal);
     barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.012, -0.58);
+    barrel.position.set(0, 0.012, -0.59);
     this.weaponGroup.add(barrel);
+
+    const brake = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.02, 0.065, 8), gunmetal);
+    brake.rotation.x = Math.PI / 2;
+    brake.position.set(0, 0.012, -0.69);
+    this.weaponGroup.add(brake);
 
     // Magazine
     const mag = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.17, 0.085), polymer);
@@ -101,49 +140,72 @@ export class PlayerController {
     mag.rotation.x = 0.22;
     this.weaponGroup.add(mag);
 
-    // Holographic sight housing
-    const sightBase = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.022, 0.09), gunmetal);
-    sightBase.position.set(0, 0.062, -0.02);
+    // Holographic sight housing + reflective tinted lens glass
+    const sightBase = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.02, 0.09), gunmetal);
+    sightBase.position.set(0, 0.066, -0.02);
     this.weaponGroup.add(sightBase);
 
-    const frameMat = new THREE.MeshStandardMaterial({ color: 0x1b2028, metalness: 0.6, roughness: 0.35 });
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x1b2028, metalness: 0.7, roughness: 0.32 });
     const leftPost = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.048, 0.05), frameMat);
-    leftPost.position.set(-0.026, 0.092, -0.02);
+    leftPost.position.set(-0.026, 0.094, -0.02);
     this.weaponGroup.add(leftPost);
 
     const rightPost = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.048, 0.05), frameMat);
-    rightPost.position.set(0.026, 0.092, -0.02);
+    rightPost.position.set(0.026, 0.094, -0.02);
     this.weaponGroup.add(rightPost);
 
     const topBar = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.008, 0.05), frameMat);
-    topBar.position.set(0, 0.116, -0.02);
+    topBar.position.set(0, 0.118, -0.02);
     this.weaponGroup.add(topBar);
 
+    const lensGlass = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.046, 0.04),
+      new THREE.MeshBasicMaterial({
+        color: 0x6ec0ff,
+        transparent: true,
+        opacity: 0.14,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    lensGlass.position.set(0, 0.094, -0.02);
+    this.weaponGroup.add(lensGlass);
+
     const holoDot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.0032, 8, 8),
+      new THREE.SphereGeometry(0.0034, 8, 8),
       new THREE.MeshBasicMaterial({ color: 0xff3b2f })
     );
-    holoDot.position.set(0, 0.092, -0.02);
+    holoDot.position.set(0, 0.094, -0.02);
     this.weaponGroup.add(holoDot);
 
-    // Muzzle flash
-    this.muzzleTip.position.set(0, 0.012, -0.71);
+    // Soft additive muzzle flare sprite (replaces boxy octahedron)
+    this.muzzleTip.position.set(0, 0.012, -0.74);
     this.weaponGroup.add(this.muzzleTip);
 
-    const muzzleMesh = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.085, 0),
-      new THREE.MeshBasicMaterial({ color: 0xffdd78, transparent: true, opacity: 0.92 })
-    );
-    muzzleMesh.position.copy(this.muzzleTip.position);
-    muzzleMesh.visible = false;
-    this.weaponGroup.add(muzzleMesh);
+    this.ejectionPort.position.set(0.06, 0.025, -0.02);
+    this.weaponGroup.add(this.ejectionPort);
 
-    const muzzleLight = new THREE.PointLight(0xffb44c, 0, 7);
+    const muzzleSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: textures.sprites.flare,
+        color: 0xffd278,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    muzzleSprite.position.copy(this.muzzleTip.position);
+    muzzleSprite.scale.setScalar(0.32);
+    muzzleSprite.visible = false;
+    this.weaponGroup.add(muzzleSprite);
+
+    const muzzleLight = new THREE.PointLight(0xffb44c, 0, 9);
     muzzleLight.position.copy(this.muzzleTip.position);
     this.weaponGroup.add(muzzleLight);
 
     this.weaponGroup.position.set(0.24, -0.22, -0.42);
-    return { muzzleMesh, muzzleLight };
+    return { muzzleSprite, muzzleLight };
   }
 
   public reset(): void {
@@ -370,7 +432,7 @@ export class PlayerController {
     if (this.muzzleFlashTimer > 0) {
       this.muzzleFlashTimer -= dt;
       if (this.muzzleFlashTimer <= 0) {
-        this.muzzleMesh.visible = false;
+        this.muzzleSprite.visible = false;
         this.muzzleLight.intensity = 0;
       }
     }
@@ -386,11 +448,25 @@ export class PlayerController {
       this.fireCooldown = 0.092;
       this.recoilKick = Math.min(0.16, this.recoilKick + (this.isADS ? 0.032 : 0.052));
       this.spreadVisual = Math.min(18, this.spreadVisual + (this.isADS ? 1.5 : 4.5));
-      this.muzzleFlashTimer = 0.04;
-      this.muzzleMesh.visible = true;
-      this.muzzleMesh.rotation.z = Math.random() * Math.PI * 2;
-      this.muzzleLight.intensity = 3.2;
+      this.muzzleFlashTimer = 0.045;
+      this.muzzleSprite.visible = true;
+      this.muzzleSprite.scale.setScalar(0.24 + Math.random() * 0.16);
+      this.muzzleLight.intensity = 4.2;
       this.audio.playCarbineShot();
+
+      // Eject spinning brass shell casing!
+      const ejectWorld = new THREE.Vector3();
+      this.ejectionPort.getWorldPosition(ejectWorld);
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+      const casing = new THREE.Mesh(this.casingGeo, this.brassMat);
+      casing.position.copy(ejectWorld);
+      this.effects.addFallingDebris(
+        casing,
+        right.multiplyScalar(2.8 + Math.random() * 1.4).add(new THREE.Vector3(0, 1.8 + Math.random() * 0.8, 0)),
+        new THREE.Vector3(14, 18, 9),
+        1.1,
+        { restitution: 0.45 }
+      );
 
       if (this.ammo === 0) {
         this.startReload();

@@ -575,4 +575,119 @@ export class AudioEngine {
     boom.start(now);
     boom.stop(now + 1.25);
   }
+
+  /**
+   * Metallic tearing & rivet shear for mid-air wing / tail-boom structural breakup.
+   */
+  public playStructuralSnap(): void {
+    if (!this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1450, now);
+    filter.frequency.exponentialRampToValueAtTime(220, now + 0.42);
+    filter.Q.value = 1.1;
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.55, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+    src.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 0.48);
+
+    [310, 520, 890].forEach((f, i) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = i === 0 ? 'sawtooth' : 'square';
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.42, now + 0.28);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.14 / (i + 1), now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.32);
+    });
+  }
+
+  /**
+   * Harsh metallic screech & rumble as the burning fuselage skids across asphalt.
+   */
+  public playWreckSkid(): void {
+    if (!this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1650, now);
+    filter.frequency.exponentialRampToValueAtTime(340, now + 1.05);
+    filter.Q.value = 2.6;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.linearRampToValueAtTime(0.24, now + 0.4);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.1);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 1.15);
+  }
+
+  /**
+   * Delayed secondary fuel-tank cook-off detonation erupting from the settled wreck.
+   */
+  public playCookOffExplosion(): void {
+    if (!this.ctx || !this.noiseBuffer || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(920, now);
+    filter.frequency.exponentialRampToValueAtTime(64, now + 1.6);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.88, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.68);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 1.72);
+
+    const sub = this.ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(112, now);
+    sub.frequency.exponentialRampToValueAtTime(22, now + 0.95);
+    const sGain = this.ctx.createGain();
+    sGain.gain.setValueAtTime(0.8, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 1.0);
+    sub.connect(sGain);
+    sGain.connect(this.masterGain);
+    sub.start(now);
+    sub.stop(now + 1.05);
+
+    // Secondary pop crackles
+    for (let i = 0; i < 4; i++) {
+      const d = 0.08 + i * 0.11;
+      const pop = this.ctx.createOscillator();
+      pop.type = 'triangle';
+      pop.frequency.setValueAtTime(280 + i * 65, now + d);
+      pop.frequency.exponentialRampToValueAtTime(62, now + d + 0.12);
+      const pGain = this.ctx.createGain();
+      pGain.gain.setValueAtTime(0.16, now + d);
+      pGain.gain.exponentialRampToValueAtTime(0.001, now + d + 0.14);
+      pop.connect(pGain);
+      pGain.connect(this.masterGain);
+      pop.start(now + d);
+      pop.stop(now + d + 0.16);
+    }
+  }
 }

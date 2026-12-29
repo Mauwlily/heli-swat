@@ -49,6 +49,8 @@ export class GameHUD {
 
   private readonly damageVignette = byId<HTMLDivElement>('damage-vignette');
   private readonly hitFlash = byId<HTMLDivElement>('hit-flash');
+  private readonly impactSlam = byId<HTMLDivElement>('impact-slam');
+  private readonly skipHint = byId<HTMLDivElement>('skip-hint');
   private readonly damageArc = byId<HTMLDivElement>('damage-arc');
 
   private readonly statTime = byId<HTMLElement>('stat-time');
@@ -59,6 +61,7 @@ export class GameHUD {
   private hitmarkerTimer = 0;
   private alertTimer = 0;
   private hitFlashAlpha = 0;
+  private impactSlamAlpha = 0;
 
   constructor() {
     this.fuseSlots = Array.from(document.querySelectorAll<HTMLDivElement>('.fuse-slot'));
@@ -91,6 +94,14 @@ export class GameHUD {
 
   public triggerImpactFlash(alpha = 0.9): void {
     this.hitFlashAlpha = Math.max(this.hitFlashAlpha, alpha);
+  }
+
+  public triggerChromaticSlam(alpha = 1.0): void {
+    this.impactSlamAlpha = Math.max(this.impactSlamAlpha, alpha);
+  }
+
+  public setSkipHintVisible(visible: boolean): void {
+    this.skipHint.classList.toggle('hidden', !visible);
   }
 
   public showAlert(message: string | null, isGold = false, duration = 0): void {
@@ -145,11 +156,16 @@ export class GameHUD {
       }
     }
 
-    // Impact flash decay
+    // Impact flash & chromatic shock slam decay
     if (this.hitFlashAlpha > 0) {
       this.hitFlashAlpha = Math.max(0, this.hitFlashAlpha - dt * 2.4);
     }
     this.hitFlash.style.opacity = String(this.hitFlashAlpha);
+
+    if (this.impactSlamAlpha > 0) {
+      this.impactSlamAlpha = Math.max(0, this.impactSlamAlpha - dt * 1.9);
+    }
+    this.impactSlam.style.opacity = String(this.impactSlamAlpha);
 
     // Low-health & damage vignette
     const lowHealthFactor = Math.max(0, 1 - health / 45) * 0.72;

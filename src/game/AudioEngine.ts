@@ -16,9 +16,14 @@ export class AudioEngine {
   private rotorBaseOsc: OscillatorNode | null = null;
   private rotorRunning = false;
 
-  // Continuous crane hydraulic nodes
-  private craneOsc: OscillatorNode | null = null;
-  private craneGain: GainNode | null = null;
+  // Continuous crane diesel-hydraulic & slewing-ring nodes
+  private craneDieselOsc: OscillatorNode | null = null;
+  private craneDieselFilter: BiquadFilterNode | null = null;
+  private craneDieselLfo: OscillatorNode | null = null;
+  private craneDieselGain: GainNode | null = null;
+  private craneGearFilter: BiquadFilterNode | null = null;
+  private craneGearGain: GainNode | null = null;
+  private craneBrakeGain: GainNode | null = null;
 
   public unlock(): void {
     if (!this.ctx) {
@@ -142,25 +147,77 @@ export class AudioEngine {
   }
 
   private setupCraneLoop(): void {
-    if (!this.ctx || !this.bedBus) return;
-    const osc = this.ctx.createOscillator();
-    osc.type = 'sawtooth';
-    osc.frequency.value = 72;
+    if (!this.ctx || !this.noiseBuffer || !this.bedBus) return;
 
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 260;
+    // 1. Heavy low-end diesel engine chug
+    const dieselOsc = this.ctx.createOscillator();
+    dieselOsc.type = 'sawtooth';
+    dieselOsc.frequency.value = 42;
 
-    const gain = this.ctx.createGain();
-    gain.gain.value = 0;
+    const dieselFilter = this.ctx.createBiquadFilter();
+    dieselFilter.type = 'lowpass';
+    dieselFilter.frequency.value = 160;
 
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.bedBus);
-    osc.start();
+    const dieselLfo = this.ctx.createOscillator();
+    dieselLfo.type = 'sine';
+    dieselLfo.frequency.value = 10.5;
+    const dieselLfoGain = this.ctx.createGain();
+    dieselLfoGain.gain.value = 45;
+    dieselLfo.connect(dieselLfoGain);
+    dieselLfoGain.connect(dieselFilter.frequency);
 
-    this.craneOsc = osc;
-    this.craneGain = gain;
+    const dieselGain = this.ctx.createGain();
+    dieselGain.gain.value = 0;
+
+    dieselOsc.connect(dieselFilter);
+    dieselFilter.connect(dieselGain);
+    dieselGain.connect(this.bedBus);
+    dieselOsc.start();
+    dieselLfo.start();
+
+    // 2. Slewing-ring gear & steel bearing rumble
+    const gearNoise = this.ctx.createBufferSource();
+    gearNoise.buffer = this.noiseBuffer;
+    gearNoise.loop = true;
+
+    const gearFilter = this.ctx.createBiquadFilter();
+    gearFilter.type = 'bandpass';
+    gearFilter.frequency.value = 125;
+    gearFilter.Q.value = 1.4;
+
+    const gearGain = this.ctx.createGain();
+    gearGain.gain.value = 0;
+
+    gearNoise.connect(gearFilter);
+    gearFilter.connect(gearGain);
+    gearGain.connect(this.bedBus);
+    gearNoise.start();
+
+    // 3. Mechanical slew-ring brake shoe metallic screech
+    const brakeNoise = this.ctx.createBufferSource();
+    brakeNoise.buffer = this.noiseBuffer;
+    brakeNoise.loop = true;
+
+    const brakeFilter = this.ctx.createBiquadFilter();
+    brakeFilter.type = 'bandpass';
+    brakeFilter.frequency.value = 860;
+    brakeFilter.Q.value = 4.6;
+
+    const brakeGain = this.ctx.createGain();
+    brakeGain.gain.value = 0;
+
+    brakeNoise.connect(brakeFilter);
+    brakeFilter.connect(brakeGain);
+    brakeGain.connect(this.bedBus);
+    brakeNoise.start();
+
+    this.craneDieselOsc = dieselOsc;
+    this.craneDieselFilter = dieselFilter;
+    this.craneDieselLfo = dieselLfo;
+    this.craneDieselGain = dieselGain;
+    this.craneGearFilter = gearFilter;
+    this.craneGearGain = gearGain;
+    this.craneBrakeGain = brakeGain;
   }
 
   public updateRotor(distance: number, active: boolean, wonky: boolean, timeSec: number): void {
@@ -197,17 +254,53 @@ export class AudioEngine {
     }
   }
 
-  public updateCraneAudio(active: boolean, angularSpeed: number, charge: number): void {
-    if (!this.ctx || !this.craneOsc || !this.craneGain) return;
-    const now = this.ctx.currentTime;
-    if (!active) {
-      this.craneGain.gain.setTargetAtTime(0, now, 0.08);
+  public updateCraneAudio(
+    active: boolean,
+    angularVelocity: number,
+    dieselLoad = 0,
+    braking = false,
+    fullThrottle = false
+  ): void {
+    if (
+      !this.ctx ||
+      !this.craneDieselOsc ||
+      !this.craneDieselFilter ||
+      !this.craneDieselLfo ||
+      !this.craneDieselGain ||
+      !this.craneGearFilter ||
+      !this.craneGearGain ||
+      !this.craneBrakeGain
+    ) {
       return;
     }
-    const targetGain = Math.min(0.26, Math.abs(angularSpeed) * 0.085 + charge * 0.18);
-    const targetFreq = 60 + Math.abs(angularSpeed) * 40 + charge * 155;
-    this.craneGain.gain.setTargetAtTime(targetGain, now, 0.04);
-    this.craneOsc.frequency.setTargetAtTime(targetFreq, now, 0.04);
+    const now = this.ctx.currentTime;
+    if (!active) {
+      this.craneDieselGain.gain.setTargetAtTime(0, now, 0.1);
+      this.craneGearGain.gain.setTargetAtTime(0, now, 0.08);
+      this.craneBrakeGain.gain.setTargetAtTime(0, now, 0.05);
+      return;
+    }
+
+    const absOmega = Math.abs(angularVelocity);
+    const load = Math.max(0, Math.min(1, dieselLoad));
+
+    // Heavy diesel idle + lugging growl under torque load
+    const dieselVol = 0.075 + load * (fullThrottle ? 0.16 : 0.11);
+    const dieselHz = 37 + load * (fullThrottle ? 26 : 16) + absOmega * 5;
+    const chugHz = 9.2 + load * (fullThrottle ? 8.0 : 4.5);
+    this.craneDieselGain.gain.setTargetAtTime(dieselVol, now, 0.06);
+    this.craneDieselOsc.frequency.setTargetAtTime(dieselHz, now, 0.06);
+    this.craneDieselFilter.frequency.setTargetAtTime(140 + load * 155, now, 0.06);
+    this.craneDieselLfo.frequency.setTargetAtTime(chugHz, now, 0.06);
+
+    // Slewing ring gear rumble scaling with actual rotational speed
+    const gearVol = Math.min(0.24, absOmega * 0.16);
+    this.craneGearGain.gain.setTargetAtTime(gearVol, now, 0.05);
+    this.craneGearFilter.frequency.setTargetAtTime(95 + absOmega * 85, now, 0.05);
+
+    // Metallic brake screech when clamping moving mass
+    const brakeVol = braking && absOmega > 0.14 ? Math.min(0.22, absOmega * 0.18) : 0;
+    this.craneBrakeGain.gain.setTargetAtTime(brakeVol, now, 0.035);
   }
 
   public playCarbineShot(ammoRemaining = 30): void {
@@ -785,76 +878,49 @@ export class AudioEngine {
     });
   }
 
-  public playCraneChargeReady(tier: 'knockout' | 'overdrive'): void {
-    if (!this.ctx || !this.noiseBuffer || !this.crunchBus || !this.bedBus) return;
+  public playCraneClutchEngage(isReversal: boolean): void {
+    if (!this.ctx || !this.crunchBus) return;
     const now = this.ctx.currentTime;
-
-    if (tier === 'knockout') {
-      // Heavy mechanical ratchet lock CLACK at 50% KO line
-      this.triggerClick(now, 320, 110, 0.08, 0.32, 'triangle');
-      this.triggerClick(now + 0.025, 1120, 740, 0.06, 0.2, 'square');
-    } else {
-      // High-pressure Overdrive ready DING + pneumatic hiss at 90%
-      [1180, 1770].forEach((freq, idx) => {
-        if (!this.ctx || !this.bedBus) return;
-        const osc = this.ctx.createOscillator();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(freq, now + idx * 0.04);
-        const g = this.ctx.createGain();
-        g.gain.setValueAtTime(0.2, now + idx * 0.04);
-        g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.04 + 0.28);
-        osc.connect(g);
-        g.connect(this.bedBus);
-        osc.start(now + idx * 0.04);
-        osc.stop(now + idx * 0.04 + 0.3);
-      });
-
-      const hiss = this.ctx.createBufferSource();
-      hiss.buffer = this.noiseBuffer;
-      const f = this.ctx.createBiquadFilter();
-      f.type = 'highpass';
-      f.frequency.value = 2800;
-      const hg = this.ctx.createGain();
-      hg.gain.setValueAtTime(0.18, now);
-      hg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-      hiss.connect(f);
-      f.connect(hg);
-      hg.connect(this.crunchBus);
-      hiss.start(now);
-      hiss.stop(now + 0.18);
-    }
+    // Heavy cast-iron hydraulic clutch & slewing-ring engagement CLUNK
+    this.triggerClick(now, isReversal ? 155 : 190, 48, 0.11, isReversal ? 0.42 : 0.28, 'triangle');
+    this.triggerClick(now + 0.022, 460, 180, 0.065, isReversal ? 0.2 : 0.14, 'square');
   }
 
-  public playCraneWhipRelease(tier: SwatTier): void {
+  public playCraneBrakeClamp(): void {
     if (!this.ctx || !this.noiseBuffer || !this.crunchBus) return;
     const now = this.ctx.currentTime;
-    const strength = tier === 'overdrive' ? 1.25 : tier === 'knockout' ? 1.0 : 0.6;
 
-    // Hydraulic pressure valve snap CLANK
-    this.triggerClick(now, 260 * strength, 68, 0.12, 0.38 * strength, 'triangle');
-    this.triggerClick(now + 0.015, 980, 420, 0.06, 0.2 * strength, 'square');
+    // Iron shoe clamp KCHUNK
+    this.triggerClick(now, 210, 56, 0.12, 0.36, 'triangle');
 
-    // Heavy steel-beam air-cut WHOOSH
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(220, now);
-    filter.frequency.exponentialRampToValueAtTime(920 * strength, now + 0.16);
-    filter.frequency.exponentialRampToValueAtTime(190, now + 0.42);
-    filter.Q.value = 1.4;
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.36 * strength, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.crunchBus);
-    src.start(now);
-    src.stop(now + 0.48);
+    // Pneumatic air-brake exhaust PSSHH
+    const hiss = this.ctx.createBufferSource();
+    hiss.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.setValueAtTime(2200, now);
+    f.frequency.exponentialRampToValueAtTime(900, now + 0.22);
+    f.Q.value = 1.2;
+    const hg = this.ctx.createGain();
+    hg.gain.setValueAtTime(0.18, now);
+    hg.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    hiss.connect(f);
+    f.connect(hg);
+    hg.connect(this.crunchBus);
+    hiss.start(now);
+    hiss.stop(now + 0.26);
+  }
+
+  public playCraneLethalMomentum(): void {
+    if (!this.ctx || !this.crunchBus) return;
+    const now = this.ctx.currentTime;
+    // Subtle mechanical tachometer relay click — industrial, not a sci-fi chime
+    this.triggerClick(now, 640, 290, 0.035, 0.14, 'square');
+    this.triggerClick(now + 0.055, 820, 410, 0.04, 0.12, 'triangle');
   }
 
   /**
-   * The signature heavy-machinery steel-boom SWAT sound!
+   * Raw heavy-machinery steel-girder vs. gunship airframe collision!
    */
   public playCraneSwat(tierOrKnockout: boolean | SwatTier): void {
     if (!this.ctx || !this.noiseBuffer || !this.crunchBus) return;
@@ -864,63 +930,67 @@ export class AudioEngine {
       typeof tierOrKnockout === 'boolean'
         ? tierOrKnockout
           ? 'knockout'
-          : 'graze'
+          : 'scrape'
         : tierOrKnockout;
 
-    const isKnockout = tier !== 'graze';
-    const isOverdrive = tier === 'overdrive';
+    const isKnockout = tier !== 'scrape';
+    const isCrushing = tier === 'crushing';
 
-    // 1. Massive Sub-Bass Impact Thump
+    // 1. Massive Sub-Bass Structural Mass Transfer Thud (22-88 Hz)
     const sub = this.ctx.createOscillator();
     sub.type = 'sine';
-    sub.frequency.setValueAtTime(isOverdrive ? 152 : isKnockout ? 135 : 95, now);
-    sub.frequency.exponentialRampToValueAtTime(isOverdrive ? 19 : 24, now + (isOverdrive ? 0.72 : isKnockout ? 0.55 : 0.25));
+    sub.frequency.setValueAtTime(isCrushing ? 96 : isKnockout ? 84 : 74, now);
+    sub.frequency.exponentialRampToValueAtTime(isCrushing ? 18 : 22, now + (isCrushing ? 0.85 : isKnockout ? 0.65 : 0.32));
     const subGain = this.ctx.createGain();
-    subGain.gain.setValueAtTime(isOverdrive ? 1.0 : isKnockout ? 0.85 : 0.48, now);
-    subGain.gain.exponentialRampToValueAtTime(0.001, now + (isOverdrive ? 0.78 : isKnockout ? 0.6 : 0.28));
+    subGain.gain.setValueAtTime(isCrushing ? 1.0 : isKnockout ? 0.88 : 0.52, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + (isCrushing ? 0.92 : isKnockout ? 0.72 : 0.35));
     sub.connect(subGain);
     subGain.connect(this.crunchBus);
     sub.start(now);
-    sub.stop(now + 0.82);
+    sub.stop(now + 0.95);
 
-    // 2. Ringing Giant Steel I-Beam BONG harmonics
-    const bellFreqs = isOverdrive
-      ? [168, 265, 428, 695, 1120, 1680]
+    // 2. Deep Groaning Steel Truss & Heavy I-Beam Resonance (low industrial frequencies)
+    const girderFreqs = isCrushing
+      ? [98, 148, 224, 340, 510]
       : isKnockout
-        ? [185, 292, 468, 742, 1180]
-        : [220, 355, 580];
-    const ringLen = isOverdrive ? 1.75 : isKnockout ? 1.35 : 0.5;
-    bellFreqs.forEach((f, idx) => {
+        ? [108, 166, 256, 390]
+        : [142, 232, 380];
+    const ringLen = isCrushing ? 1.85 : isKnockout ? 1.45 : 0.58;
+    girderFreqs.forEach((f, idx) => {
       if (!this.ctx || !this.crunchBus) return;
       const osc = this.ctx.createOscillator();
-      osc.type = idx < 2 ? 'triangle' : 'sine';
+      osc.type = idx < 2 ? 'sawtooth' : 'triangle';
       osc.frequency.setValueAtTime(f, now);
-      osc.frequency.exponentialRampToValueAtTime(f * 0.93, now + ringLen);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.88, now + ringLen);
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = isKnockout ? 680 : 540;
       const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime((isOverdrive ? 0.32 : isKnockout ? 0.26 : 0.14) / (1 + idx * 0.32), now);
+      gain.gain.setValueAtTime((isCrushing ? 0.3 : isKnockout ? 0.24 : 0.14) / (1 + idx * 0.38), now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + ringLen + 0.06);
-      osc.connect(gain);
+      osc.connect(lp);
+      lp.connect(gain);
       gain.connect(this.crunchBus);
       osc.start(now);
       osc.stop(now + ringLen + 0.1);
     });
 
-    // 3. Tearing fuselage crunch burst
+    // 3. Prolonged Grinding / Tearing Aluminum & Shattering Rotor Crunch
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(isOverdrive ? 1280 : 980, now);
-    filter.frequency.exponentialRampToValueAtTime(120, now + (isOverdrive ? 0.72 : 0.55));
-    filter.Q.value = 0.75;
+    filter.frequency.setValueAtTime(isCrushing ? 920 : isKnockout ? 760 : 1120, now);
+    filter.frequency.exponentialRampToValueAtTime(110, now + (isCrushing ? 0.92 : isKnockout ? 0.74 : 0.42));
+    filter.Q.value = isKnockout ? 0.78 : 1.8;
     const nGain = this.ctx.createGain();
-    nGain.gain.setValueAtTime(isOverdrive ? 0.85 : isKnockout ? 0.68 : 0.36, now);
-    nGain.gain.exponentialRampToValueAtTime(0.001, now + (isOverdrive ? 0.76 : isKnockout ? 0.62 : 0.3));
+    nGain.gain.setValueAtTime(isCrushing ? 0.88 : isKnockout ? 0.72 : 0.42, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + (isCrushing ? 0.96 : isKnockout ? 0.78 : 0.45));
     src.connect(filter);
     filter.connect(nGain);
     nGain.connect(this.crunchBus);
     src.start(now);
-    src.stop(now + 0.8);
+    src.stop(now + 1.0);
   }
 
   public playCrashExplosion(): void {

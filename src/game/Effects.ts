@@ -646,69 +646,119 @@ export class EffectsManager {
   }
 
   /**
-   * Massive directional crane-boom impact!
+   * Raw industrial metal-on-metal crane-boom collision!
+   * Emphasizes grinding steel sparks, dark kerosene/oil smoke, torn aluminum panels,
+   * and shattered glass rather than glowing plasma shock-domes.
    */
-  public spawnSwatImpact(pos: THREE.Vector3, impulseDir: THREE.Vector3, isOverdrive = false): void {
-    const mult = isOverdrive ? 1.32 : 1.0;
-    this.spawnFlashLight(pos, isOverdrive ? 0xfff8d8 : 0xfff0c2, 58 * mult, 0.72 * mult, 95 * mult);
-    // Vertical/tilted shock-cone perpendicular to strike vector + horizontal shockwave
-    this.spawnShockwave(pos, 23 * mult, isOverdrive ? 0xfff2b2 : 0xffe096, 0.56, impulseDir);
-    this.spawnShockwave(pos, 19 * mult, 0xff8c28, 0.66);
-    if (isOverdrive) {
-      this.spawnShockwave(pos, 30, 0xfff8dc, 0.44, impulseDir);
+  public spawnSwatImpact(pos: THREE.Vector3, impulseDir: THREE.Vector3, isCrushing = false): void {
+    const mult = isCrushing ? 1.25 : 1.0;
+
+    // Restrained warm spark/fuel ignition flash (not blinding white plasma)
+    this.spawnFlashLight(pos, 0xffbd68, 28 * mult, 0.32 * mult, 52 * mult);
+
+    // Subtle dusty/smoky air-displacement ring (muted warm-gray, no neon dome)
+    this.spawnShockwave(pos, 12.5 * mult, 0x8f8274, 0.34, impulseDir);
+
+    // Massive directional grinding steel spark cascade along shear plane
+    this.spawnDirectedSparks(pos, impulseDir, 1.05, Math.round(115 * mult), 0xffc85a, 28 * mult);
+    this.spawnSparks(pos, Math.round(48 * mult), 0xff8228, 19 * mult);
+
+    // Heavy billowing black kerosene/oil smoke & localized ruptured fuel-line fire puff
+    for (let i = 0; i < Math.round(12 * mult); i++) {
+      this.pushSprite({
+        pos: pos.clone().add(
+          new THREE.Vector3(
+            (Math.random() - 0.5) * 2.8,
+            (Math.random() - 0.4) * 1.8,
+            (Math.random() - 0.5) * 2.8
+          )
+        ),
+        vel: impulseDir
+          .clone()
+          .multiplyScalar(4 + Math.random() * 8)
+          .add(new THREE.Vector3((Math.random() - 0.5) * 4, 1.5 + Math.random() * 4, (Math.random() - 0.5) * 4)),
+        texture: this.sprites.smokePuff,
+        additive: false,
+        startScale: (2.0 + Math.random() * 1.5) * mult,
+        endScale: (6.2 + Math.random() * 2.8) * mult,
+        life: 1.6 + Math.random() * 1.1,
+        gravity: -1.2,
+        drag: 1.6,
+        colorStart: i % 3 === 0 ? 0x3a322c : 0x16181e,
+        colorEnd: 0x0e1014,
+        startOpacity: 0.78,
+      });
     }
-    this.spawnBlastDome(pos, 17 * mult, isOverdrive ? 0xffe28a : 0xffc864, 0.48);
 
-    this.spawnDirectedSparks(pos, impulseDir, 1.18, Math.round(95 * mult), 0xffd268, 36 * mult);
-    this.spawnSparks(pos, Math.round(48 * mult), 0xff6220, 26 * mult);
-    this.spawnExplosion(pos, 1.85 * mult);
+    for (let i = 0; i < Math.round(6 * mult); i++) {
+      this.pushSprite({
+        pos: pos.clone().add(
+          new THREE.Vector3((Math.random() - 0.5) * 1.6, (Math.random() - 0.4) * 1.2, (Math.random() - 0.5) * 1.6)
+        ),
+        vel: impulseDir
+          .clone()
+          .multiplyScalar(3 + Math.random() * 6)
+          .add(new THREE.Vector3((Math.random() - 0.5) * 3, 1.2 + Math.random() * 3, (Math.random() - 0.5) * 3)),
+        texture: this.sprites.fireball,
+        additive: true,
+        startScale: (1.4 + Math.random() * 1.0) * mult,
+        endScale: (3.4 + Math.random() * 1.6) * mult,
+        life: 0.34 + Math.random() * 0.28,
+        gravity: -1.5,
+        drag: 2.6,
+        colorStart: 0xffa638,
+        colorEnd: 0x7d1a08,
+        startOpacity: 0.82,
+      });
+    }
 
-    // Reflective shattered cockpit canopy glass shards spraying away
-    for (let i = 0; i < 12; i++) {
+    // Reflective shattered cockpit canopy glass shards spraying off the shear
+    for (let i = 0; i < 14; i++) {
       const mat = new THREE.MeshBasicMaterial({
         map: this.sprites.glassShard,
-        color: 0xd0ecff,
+        color: 0xc2dce8,
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: 0.88,
+        opacity: 0.82,
       });
       const shard = new THREE.Mesh(this.sparkGeo, mat);
       shard.position.copy(pos).add(
-        new THREE.Vector3((Math.random() - 0.5) * 2.2, (Math.random() - 0.5) * 1.5, (Math.random() - 0.5) * 2.2)
+        new THREE.Vector3((Math.random() - 0.5) * 2.2, (Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 2.2)
       );
-      const sz = 0.45 + Math.random() * 0.6;
+      const sz = 0.4 + Math.random() * 0.55;
       shard.scale.set(sz, sz, 1);
       const vel = impulseDir
         .clone()
-        .multiplyScalar(16 + Math.random() * 18)
-        .add(new THREE.Vector3((Math.random() - 0.5) * 14, 4 + Math.random() * 10, (Math.random() - 0.5) * 14));
+        .multiplyScalar(10 + Math.random() * 12)
+        .add(new THREE.Vector3((Math.random() - 0.5) * 9, 1.5 + Math.random() * 5, (Math.random() - 0.5) * 9));
       this.addFallingDebris(
         shard,
         vel,
-        new THREE.Vector3((Math.random() - 0.5) * 22, (Math.random() - 0.5) * 22, (Math.random() - 0.5) * 22),
+        new THREE.Vector3((Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18),
         5.5,
-        { restitution: 0.25 }
+        { restitution: 0.22 }
       );
     }
 
-    // Small spinning glowing hull scraps fanning out from impact point
-    const scrapMat = new THREE.MeshStandardMaterial({ color: 0x383f4b, metalness: 0.72, roughness: 0.35 });
-    for (let i = 0; i < 10; i++) {
-      const w = 0.35 + Math.random() * 0.75;
+    // Heavy torn painted fuselage aluminum panels & bent steel scraps
+    const scrapMat = new THREE.MeshStandardMaterial({ color: 0x353c46, metalness: 0.72, roughness: 0.44 });
+    const count = Math.round(14 * mult);
+    for (let i = 0; i < count; i++) {
+      const w = 0.4 + Math.random() * 0.85;
       const h = 0.08 + Math.random() * 0.14;
-      const d = 0.45 + Math.random() * 0.9;
+      const d = 0.5 + Math.random() * 1.05;
       const scrap = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), scrapMat);
       scrap.position.copy(pos);
       const vel = impulseDir
         .clone()
-        .multiplyScalar(18 + Math.random() * 22)
-        .add(new THREE.Vector3((Math.random() - 0.5) * 18, 4 + Math.random() * 12, (Math.random() - 0.5) * 18));
+        .multiplyScalar(10 + Math.random() * 14)
+        .add(new THREE.Vector3((Math.random() - 0.5) * 12, 1.5 + Math.random() * 6, (Math.random() - 0.5) * 12));
       this.addFallingDebris(
         scrap,
         vel,
-        new THREE.Vector3((Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18),
+        new THREE.Vector3((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14),
         12,
-        { smokeTrail: i % 2 === 0, fireTrail: i % 3 === 0 }
+        { smokeTrail: i % 2 === 0, fireTrail: i % 5 === 0, restitution: 0.24 }
       );
     }
   }

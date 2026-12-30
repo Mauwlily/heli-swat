@@ -56,6 +56,7 @@ export class HelicopterBoss {
   public readonly fuseHitboxes: THREE.Mesh[] = [];
 
   public readonly position = new THREE.Vector3(0, 26, -38);
+  public readonly prevPosition = new THREE.Vector3(0, 26, -38);
   public readonly velocity = new THREE.Vector3();
   public isWonky = false;
   public isCrashing = false;
@@ -617,6 +618,7 @@ export class HelicopterBoss {
 
   public reset(): void {
     this.position.set(0, 26, -38);
+    this.prevPosition.copy(this.position);
     this.velocity.set(0, 0, 0);
     this.grazeBounceVel.set(0, 0, 0);
     this.crashAngVel.set(0, 0, 0);
@@ -736,9 +738,33 @@ export class HelicopterBoss {
     return slot.fuseGroup.getWorldPosition(out);
   }
 
-  public applyGrazeBounce(dir: THREE.Vector3, speed: number): void {
-    this.grazeBounceVel.copy(dir).multiplyScalar(Math.max(12, speed * 0.7));
-    this.flinchTimer = 0.65;
+  public applyScrapeShove(
+    shoveDir: THREE.Vector3,
+    shoveSpeed: number,
+    reverseOrbit = false
+  ): void {
+    this.grazeBounceVel.copy(shoveDir).multiplyScalar(Math.max(8, shoveSpeed));
+    this.flinchTimer = 0.85;
+    if (reverseOrbit) {
+      this.orbitDir *= -1;
+    }
+  }
+
+  /**
+   * Unconditional hard solid separation so the helicopter never clips through
+   * a stationary or slow-moving crane boom, counterweight, or mast.
+   */
+  public applySolidSeparation(resolvedPos: THREE.Vector3, normal: THREE.Vector3): void {
+    this.position.copy(resolvedPos);
+    this.root.position.copy(this.position);
+    const vn = this.velocity.dot(normal);
+    if (vn < 0) {
+      this.velocity.addScaledVector(normal, -vn);
+    }
+    const bn = this.grazeBounceVel.dot(normal);
+    if (bn < 0) {
+      this.grazeBounceVel.addScaledVector(normal, -bn);
+    }
   }
 
   private detachSubAssembly(
@@ -764,12 +790,14 @@ export class HelicopterBoss {
   }
 
   /**
-   * Home-run knockout swat — triggers multi-stage structural breakup!
+   * Grounded heavy mass-transfer swat — clubs the gunship sideways/downward and
+   * triggers multi-stage structural breakup!
    */
   public launchFromSwat(
     impulseDir: THREE.Vector3,
-    impactSpeedMs: number,
-    isOverdrive = false
+    launchSpeedMs: number,
+    verticalVelMs: number,
+    isCrushing = false
   ): void {
     this.isCrashing = true;
     this.hasCrashed = false;
@@ -785,16 +813,14 @@ export class HelicopterBoss {
     this.laserBeamMesh.visible = false;
     this.spotlightCone.visible = false;
 
-    const launchSpeed = isOverdrive
-      ? Math.max(52, Math.min(78, impactSpeedMs * 1.12))
-      : Math.max(38, Math.min(64, impactSpeedMs * 1.05));
+    const launchSpeed = Math.max(20, Math.min(39, launchSpeedMs));
     this.velocity.copy(impulseDir).multiplyScalar(launchSpeed);
-    this.velocity.y = Math.max(isOverdrive ? 13.5 : 11, this.velocity.y + (isOverdrive ? 11 : 9));
-    const spinMult = isOverdrive ? 1.35 : 1.0;
+    this.velocity.y = verticalVelMs;
+    const spinMult = isCrushing ? 1.22 : 1.0;
     this.crashAngVel.set(
-      (4.8 + Math.random() * 2.2) * spinMult,
-      8.2 * (Math.random() > 0.5 ? 1 : -1) * spinMult,
-      5.6 * spinMult
+      (2.4 + Math.random() * 1.4) * spinMult,
+      (3.6 + Math.random() * 1.1) * (Math.random() > 0.5 ? 1 : -1) * spinMult,
+      (2.9 + Math.random() * 1.2) * spinMult
     );
 
     // STAGE 1: Immediately shear off ALL 4 main rotor blades individually!
@@ -814,14 +840,14 @@ export class HelicopterBoss {
       bladeGroup.rotation.y = ang;
       const bVel = impulseDir
         .clone()
-        .multiplyScalar(14 + Math.random() * 14)
-        .add(new THREE.Vector3(Math.cos(ang) * 16, 8 + Math.random() * 8, Math.sin(ang) * 16));
+        .multiplyScalar(8 + Math.random() * 8)
+        .add(new THREE.Vector3(Math.cos(ang) * 9, 2.5 + Math.random() * 4.5, Math.sin(ang) * 9));
       this.effects.addFallingDebris(
         bladeGroup,
         bVel,
-        new THREE.Vector3((Math.random() - 0.5) * 9, 20 * (i % 2 === 0 ? 1 : -1), (Math.random() - 0.5) * 9),
+        new THREE.Vector3((Math.random() - 0.5) * 7, 13 * (i % 2 === 0 ? 1 : -1), (Math.random() - 0.5) * 7),
         14,
-        { smokeTrail: true, fireTrail: i < 2 }
+        { smokeTrail: true, fireTrail: i === 0 }
       );
     }
 
@@ -834,15 +860,15 @@ export class HelicopterBoss {
       const lwVel = this.velocity
         .clone()
         .multiplyScalar(0.55)
-        .add(new THREE.Vector3(-12, 7, (Math.random() - 0.5) * 10));
+        .add(new THREE.Vector3(-7, 3.5, (Math.random() - 0.5) * 6));
       const wp = this.detachSubAssembly(
         this.leftWingGroup,
         lwVel,
-        new THREE.Vector3(7, -9, 11),
+        new THREE.Vector3(5, -6, 7),
         true,
         true
       );
-      this.effects.spawnSubAssemblyBreak(wp, 1.0);
+      this.effects.spawnSubAssemblyBreak(wp, 0.9);
     }
   }
 
@@ -860,6 +886,8 @@ export class HelicopterBoss {
     onCrashImpact: (pos: THREE.Vector3) => void,
     onExplosionNearPlayer?: (pos: THREE.Vector3, dist: number) => void
   ): void {
+    this.prevPosition.copy(this.position);
+
     // Animate nav/strobe lights
     if (this.navRedMat && this.navGreenMat && this.strobeWhiteMat) {
       const strobe = Math.sin(timeSec * 11) > 0.72;
@@ -926,7 +954,7 @@ export class HelicopterBoss {
       if (this.wallBounceCooldown > 0) this.wallBounceCooldown -= dt;
 
       if (this.crashStage === 'SPINNING_DOWN') {
-        this.velocity.y -= 17.8 * dt;
+        this.velocity.y -= 23.5 * dt;
         this.position.addScaledVector(this.velocity, dt);
         this.root.position.copy(this.position);
         this.root.rotation.x += this.crashAngVel.x * dt;
@@ -1023,12 +1051,12 @@ export class HelicopterBoss {
             );
           }
 
-          // Retain horizontal momentum to skid & plow forward across asphalt!
+          // Retain horizontal momentum to skid & plow forward across asphalt (heavy thud, low bounce)
           if (!this.groundBounced) {
             this.groundBounced = true;
-            this.velocity.y = 6.2;
-            this.velocity.x *= 0.56;
-            this.velocity.z *= 0.56;
+            this.velocity.y = 3.4;
+            this.velocity.x *= 0.54;
+            this.velocity.z *= 0.54;
             this.crashAngVel.multiplyScalar(0.45);
           }
           this.crashStage = 'SKIDDING';
@@ -1140,9 +1168,10 @@ export class HelicopterBoss {
     let desiredPos: THREE.Vector3;
 
     if (this.isWonky) {
-      this.orbitAngle += dt * 0.56;
-      const wobbleR = 19.5 + Math.sin(timeSec * 1.45) * 3.4;
-      const wobbleY = 18.9 + Math.sin(timeSec * 3.1) * 1.25 + Math.cos(timeSec * 5.7) * 0.55;
+      const sputterSpeed = 0.4 + Math.sin(timeSec * 2.3) * 0.1;
+      this.orbitAngle += dt * sputterSpeed * this.orbitDir;
+      const wobbleR = 19.4 + Math.sin(timeSec * 1.35) * 3.2;
+      const wobbleY = 19.0 + Math.sin(timeSec * 2.9) * 1.15 + Math.cos(timeSec * 5.2) * 0.45;
       desiredPos = new THREE.Vector3(
         Math.cos(this.orbitAngle) * wobbleR,
         wobbleY,

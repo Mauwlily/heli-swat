@@ -4,50 +4,87 @@ import type { EffectsManager } from './Effects';
 import { CraneDashDisplay, type DockyardTextures } from './Textures';
 import { Spring1D, type TraumaSample, expDecayFactor } from './feelMath';
 import {
-  CRANE_KNOCKOUT_CHARGE,
-  CRANE_KNOCKOUT_SPEED_MS,
-  CRANE_OVERDRIVE_CHARGE,
-  CRANE_OVERDRIVE_SPEED_MS,
+  CRANE_CRUSHING_SPEED_MS,
+  CRANE_LETHAL_SPEED_MS,
+  CRANE_MAX_THROTTLE_SPEED,
   checkSweptBoomHit,
-  computeCraneSwatRelease,
+  createInitialCraneSlewState,
+  resolveBoomSolidCollision,
+  stepCraneSlew,
   type BoomSweepHit,
+  type CraneSlewState,
+  type ImpactMomentumTransfer,
+  type SolidBoomResolution,
 } from './swatMath';
+
+export interface CraneTelemetry {
+  angularVelocity: number;
+  tipSpeedKmh: number;
+  /** 0..1 normalized against crushing tip speed (lethal line sits near 0.64) */
+  momentumFrac: number;
+  isLethalMomentum: boolean;
+  isCrushingMomentum: boolean;
+  isBraking: boolean;
+  isFullThrottle: boolean;
+  dieselLoad: number;
+  brakeHeat: number;
+  slewDir: number;
+}
 
 export class TowerCrane {
   public readonly pivotPos = new THREE.Vector3(0, 19.0, 0);
+  public readonly boomBackR = -12.6; // rear counterweight boom extent
   public readonly boomMinR = 8.5;
   public readonly boomMaxR = 26.8;
   public readonly boomHalfThickness = 1.65;
+  public readonly mastRadius = 2.6;
+  public readonly mastMaxY = 25.8;
 
-  public yaw = 0;
-  public angularVelocity = 0;
-  public charge = 0; // 0..1
   public isOccupied = false;
+  public isCoastingCinematic = false;
 
-  private prevYaw = 0;
-  private isCharging = false;
-  private reachedKnockout = false;
-  private reachedOverdrive = false;
-  private lockedWhipSign: 1 | -1 | null = null;
+  private slewState: CraneSlewState = createInitialCraneSlewState(0);
+  private prevEffectiveYaw = 0;
   private slewInput = 0;
-  private whipCooldown = 0;
-  private grazeCooldown = 0;
-  private preferredWhipDir: 1 | -1 = 1;
+  private fullThrottle = false;
+  private braking = false;
+  private wasBraking = false;
+  private prevSlewInput = 0;
+  private wasLethalSpeed = false;
+
+  // Cab free-look offsets (radians relative to cab forward)
+  private cabLookYaw = 0;
+  private cabLookPitch = -0.05;
+
+  // Inertial cab & hook physical cues
+  private cabSwayRoll = 0;
+  private cabSwayPitch = 0;
+  private hookRoll = 0;
+  private hookRollVel = 0;
+  private hookPitch = 0;
+  private hookPitchVel = 0;
+
   private recoilAmp = 0;
   private recoilPhase = 0;
-  private sparkTimer = 0;
-  private readonly fovKickSpring = new Spring1D(165, 16);
+  private scrapeFxCooldown = 0;
+  private exhaustTimer = 0;
+  private brakeSparkTimer = 0;
+  private readonly fovKickSpring = new Spring1D(135, 16);
 
   public readonly turntable = new THREE.Group();
+  private readonly boomGroup = new THREE.Group();
+  private readonly hookPendulumGroup = new THREE.Group();
   private readonly leftLever: THREE.Mesh;
   private readonly rightLever: THREE.Mesh;
-  private readonly hammerGlowMat: THREE.MeshStandardMaterial;
-  private readonly hammerAnchor = new THREE.Object3D();
+  private readonly brakeLever: THREE.Mesh;
+  private readonly exhaustAnchor = new THREE.Object3D();
+  private readonly slewRingAnchor = new THREE.Object3D();
   private readonly cabBeaconLight: THREE.PointLight;
   private readonly cabInteriorLight: THREE.PointLight;
   private readonly cabBeaconRing: THREE.Mesh;
-  private readonly swingTrailMesh: THREE.Mesh;
-  private readonly swingTrailMat: THREE.MeshBasicMaterial;
+  private readonly cabStrobeRotor: THREE.Group;
+  private readonly cabStrobeMat: THREE.MeshBasicMaterial;
+  private readonly jibWorkLight: THREE.SpotLight;
   private readonly apexBeaconMat: THREE.MeshBasicMaterial;
   private readonly dashDisplay = new CraneDashDisplay();
 
@@ -63,200 +100,310 @@ export class TowerCrane {
     this.audio = audio;
     this.effects = effects;
     this.turntable.position.copy(this.pivotPos);
+    this.turntable.add(this.boomGroup);
 
     const parts = this.buildCraneAssembly(scene, textures);
     this.leftLever = parts.leftLever;
     this.rightLever = parts.rightLever;
-    this.hammerGlowMat = parts.hammerGlowMat;
+    this.brakeLever = parts.brakeLever;
     this.cabBeaconLight = parts.cabBeaconLight;
     this.cabInteriorLight = parts.cabInteriorLight;
     this.cabBeaconRing = parts.cabBeaconRing;
-    this.swingTrailMesh = parts.swingTrailMesh;
-    this.swingTrailMat = parts.swingTrailMat;
+    this.cabStrobeRotor = parts.cabStrobeRotor;
+    this.cabStrobeMat = parts.cabStrobeMat;
+    this.jibWorkLight = parts.jibWorkLight;
     this.apexBeaconMat = parts.apexBeaconMat;
 
     scene.add(this.turntable);
   }
 
+  public get yaw(): number {
+    return this.slewState.yaw;
+  }
+
+  public get effectiveBoomYaw(): number {
+    return this.slewState.yaw + this.slewState.boomFlex;
+  }
+
+  public get angularVelocity(): number {
+    return this.slewState.angularVelocity;
+  }
+
+  public getTelemetry(): CraneTelemetry {
+    // Tip speed evaluated at representative strike head radius (24m)
+    const tipSpeedMs = Math.abs(this.slewState.angularVelocity) * 24.0;
+    const tipSpeedKmh = tipSpeedMs * 3.6;
+    const maxRefSpeedMs = CRANE_MAX_THROTTLE_SPEED * 24.0;
+    const momentumFrac = Math.max(0, Math.min(1, tipSpeedMs / maxRefSpeedMs));
+    return {
+      angularVelocity: this.slewState.angularVelocity,
+      tipSpeedKmh,
+      momentumFrac,
+      isLethalMomentum: tipSpeedMs >= CRANE_LETHAL_SPEED_MS,
+      isCrushingMomentum: tipSpeedMs >= CRANE_CRUSHING_SPEED_MS,
+      isBraking: this.braking,
+      isFullThrottle: this.fullThrottle,
+      dieselLoad: this.slewState.dieselLoad,
+      brakeHeat: this.slewState.brakeHeat,
+      slewDir: this.slewInput,
+    };
+  }
+
   private buildCraneAssembly(scene: THREE.Scene, textures: DockyardTextures) {
     const yellowMat = new THREE.MeshStandardMaterial({
-      color: 0xf2b01a,
-      roughness: 0.38,
-      metalness: 0.56,
-      envMapIntensity: 1.15,
+      color: 0xd99c18,
+      roughness: 0.48,
+      metalness: 0.48,
+      envMapIntensity: 0.95,
     });
     const darkSteel = new THREE.MeshStandardMaterial({
-      color: 0x222832,
-      roughness: 0.48,
+      color: 0x20252d,
+      roughness: 0.56,
       metalness: 0.72,
-      envMapIntensity: 1.1,
+      envMapIntensity: 0.95,
     });
-    const chromeMat = new THREE.MeshStandardMaterial({
-      color: 0xc8d2de,
-      roughness: 0.22,
-      metalness: 0.92,
-      envMapIntensity: 1.4,
+    const weatheredSteel = new THREE.MeshStandardMaterial({
+      map: textures.gunmetal.map,
+      bumpMap: textures.gunmetal.bumpMap,
+      bumpScale: 0.08,
+      roughnessMap: textures.gunmetal.roughnessMap,
+      color: 0x383f49,
+      roughness: 0.92,
+      metalness: 0.68,
+      envMapIntensity: 0.9,
+    });
+    const rustIron = new THREE.MeshStandardMaterial({
+      color: 0x4a3326,
+      roughness: 0.82,
+      metalness: 0.45,
     });
     const hazardMat = new THREE.MeshStandardMaterial({
       map: textures.hazard.map,
       bumpMap: textures.hazard.bumpMap,
-      bumpScale: 0.04,
+      bumpScale: 0.05,
       roughnessMap: textures.hazard.roughnessMap,
       roughness: 1.0,
-      metalness: 0.32,
+      metalness: 0.28,
     });
     const concreteMat = new THREE.MeshStandardMaterial({
       map: textures.concrete.map,
       bumpMap: textures.concrete.bumpMap,
-      bumpScale: 0.06,
+      bumpScale: 0.07,
       roughnessMap: textures.concrete.roughnessMap,
       roughness: 1.0,
     });
     const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x8cc6f0,
+      color: 0x7ba8c7,
       transparent: true,
       opacity: 0.14,
-      roughness: 0.08,
-      metalness: 0.85,
-      envMapIntensity: 1.4,
+      roughness: 0.14,
+      metalness: 0.72,
+      envMapIntensity: 1.15,
     });
 
-    // Slewing ring gear base
-    const slewRing = new THREE.Mesh(new THREE.CylinderGeometry(2.35, 2.55, 0.82, 20), darkSteel);
-    slewRing.position.y = -0.35;
+    // Slewing ring gear base + heavy tooth collar
+    const slewRing = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.62, 0.86, 24), darkSteel);
+    slewRing.position.y = -0.36;
     this.turntable.add(slewRing);
 
+    const gearCollar = new THREE.Mesh(new THREE.CylinderGeometry(2.68, 2.68, 0.26, 24), rustIron);
+    gearCollar.position.y = -0.18;
+    this.turntable.add(gearCollar);
+
+    this.slewRingAnchor.position.set(0, -0.25, -2.5);
+    this.turntable.add(this.slewRingAnchor);
+
     // Apex A-frame tower above cab
-    const apexLeft = new THREE.Mesh(new THREE.BoxGeometry(0.36, 6.4, 0.36), yellowMat);
-    apexLeft.position.set(-1.0, 3.25, 0.5);
+    const apexLeft = new THREE.Mesh(new THREE.BoxGeometry(0.38, 6.5, 0.38), yellowMat);
+    apexLeft.position.set(-1.02, 3.28, 0.5);
     apexLeft.rotation.z = -0.18;
     this.turntable.add(apexLeft);
     const apexRight = apexLeft.clone();
-    apexRight.position.x = 1.0;
+    apexRight.position.x = 1.02;
     apexRight.rotation.z = 0.18;
     this.turntable.add(apexRight);
 
-    const apexCap = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.45, 0.95), darkSteel);
-    apexCap.position.set(0, 6.45, 0.5);
+    const apexCap = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.48, 1.0), darkSteel);
+    apexCap.position.set(0, 6.5, 0.5);
     this.turntable.add(apexCap);
 
     // Blinking red aviation obstruction beacon at apex + boom tip
     const apexBeaconMat = new THREE.MeshBasicMaterial({ color: 0xff3b28 });
-    const apexBulb = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 10), apexBeaconMat);
-    apexBulb.position.set(0, 6.95, 0.5);
+    const apexBulb = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), apexBeaconMat);
+    apexBulb.position.set(0, 6.98, 0.5);
     this.turntable.add(apexBulb);
 
-    const tipBulb = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), apexBeaconMat);
-    tipBulb.position.set(0, 2.05, -25.2);
-    this.turntable.add(tipBulb);
-
-    // Rear Counterweight Boom (+Z direction)
-    const counterBoom = new THREE.Mesh(new THREE.BoxGeometry(1.75, 1.4, 11.6), yellowMat);
-    counterBoom.position.set(0, 0.6, 6.5);
+    // Rear Counterweight Boom (+Z direction) + Diesel Generator & Exhaust Stack
+    const counterBoom = new THREE.Mesh(new THREE.BoxGeometry(1.85, 1.48, 11.8), yellowMat);
+    counterBoom.position.set(0, 0.62, 6.5);
     counterBoom.castShadow = true;
     this.turntable.add(counterBoom);
 
-    const counterWeight = new THREE.Mesh(new THREE.BoxGeometry(3.5, 2.3, 3.3), concreteMat);
-    counterWeight.position.set(0, 0.8, 10.8);
-    counterWeight.castShadow = true;
-    this.turntable.add(counterWeight);
+    // Multi-slab precast concrete ballast blocks
+    for (let bi = 0; bi < 3; bi++) {
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(3.65, 2.4, 1.08), concreteMat);
+      slab.position.set(0, 0.85, 9.5 + bi * 1.22);
+      slab.castShadow = true;
+      this.turntable.add(slab);
+    }
+
+    // Diesel machinery house behind cab (+Z)
+    const engineHouse = new THREE.Mesh(new THREE.BoxGeometry(2.35, 1.85, 3.4), weatheredSteel);
+    engineHouse.position.set(0, 1.82, 4.1);
+    engineHouse.castShadow = true;
+    this.turntable.add(engineHouse);
+
+    // Vertical rusted diesel exhaust stack
+    const exhaustPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 2.35, 10), rustIron);
+    exhaustPipe.position.set(-0.95, 3.65, 3.85);
+    this.turntable.add(exhaustPipe);
+
+    const exhaustCap = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.14, 0.24, 10), darkSteel);
+    exhaustCap.position.set(-0.95, 4.86, 3.85);
+    this.turntable.add(exhaustCap);
+
+    this.exhaustAnchor.position.set(-0.95, 5.05, 3.85);
+    this.turntable.add(this.exhaustAnchor);
+
+    // Rear stay cable
+    const cableMat = new THREE.MeshBasicMaterial({ color: 0x1a1e24 });
+    const backCableLen = Math.hypot(10.5, 4.8);
+    const backCable = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, backCableLen, 6), cableMat);
+    backCable.position.set(0, 3.9, 5.6);
+    backCable.rotation.x = -(Math.PI / 2 - Math.atan2(4.8, 10.5));
+    this.turntable.add(backCable);
 
     // =========================================================================
-    // MASSIVE 26.5m FORWARD SWINGING STEEL LATTICE BOOM (-Z direction)
+    // MASSIVE 26.5m FORWARD STEEL LATTICE BOOM (child of boomGroup for flex!)
     // =========================================================================
     const boomLen = 26.2;
     for (const sx of [-0.95, 0.95]) {
-      const lowerChord = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.28, boomLen), yellowMat);
+      const lowerChord = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, boomLen), yellowMat);
       lowerChord.position.set(sx, -0.35, -boomLen * 0.5 - 0.8);
       lowerChord.castShadow = true;
-      this.turntable.add(lowerChord);
+      this.boomGroup.add(lowerChord);
     }
-    const topChord = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.32, boomLen), yellowMat);
+    const topChord = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.34, boomLen), yellowMat);
     topChord.position.set(0, 1.55, -boomLen * 0.5 - 0.8);
     topChord.castShadow = true;
-    this.turntable.add(topChord);
+    this.boomGroup.add(topChord);
 
     const segments = 11;
     const segLen = boomLen / segments;
     for (let i = 0; i < segments; i++) {
       const zPos = -1.6 - i * segLen;
-      const floorStrut = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.16, 0.16), darkSteel);
+      const floorStrut = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.17, 0.17), darkSteel);
       floorStrut.position.set(0, -0.35, zPos);
-      this.turntable.add(floorStrut);
+      this.boomGroup.add(floorStrut);
 
       for (const sx of [-1, 1]) {
-        const rib = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.15, 0.16), yellowMat);
+        const rib = new THREE.Mesh(new THREE.BoxGeometry(0.17, 2.15, 0.17), yellowMat);
         rib.position.set(sx * 0.48, 0.6, zPos);
         rib.rotation.z = sx * 0.44;
-        this.turntable.add(rib);
+        this.boomGroup.add(rib);
       }
     }
 
-    // Suspension steel cables
-    const cableMat = new THREE.MeshBasicMaterial({ color: 0x1b1f26 });
+    // Twin heavy suspension steel cables connected to jib
     const cableLen = Math.hypot(23, 4.8);
-    const frontCable = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, cableLen, 6), cableMat);
-    frontCable.position.set(0, 3.8, -11.8);
-    frontCable.rotation.x = Math.PI / 2 - Math.atan2(4.8, 23);
-    this.turntable.add(frontCable);
-
-    const backCableLen = Math.hypot(10.5, 4.8);
-    const backCable = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, backCableLen, 6), cableMat);
-    backCable.position.set(0, 3.9, 5.6);
-    backCable.rotation.x = -(Math.PI / 2 - Math.atan2(4.8, 10.5));
-    this.turntable.add(backCable);
-
-    // HEAVY STEEL WRECKING-BEAM SWATTING HEAD (z = -22 to -26.8)
-    const hammerCore = new THREE.Mesh(new THREE.BoxGeometry(2.7, 2.8, 4.8), hazardMat);
-    hammerCore.position.set(0, 0.35, -24.8);
-    hammerCore.castShadow = true;
-    this.turntable.add(hammerCore);
-
-    const ramFlange = new THREE.Mesh(new THREE.BoxGeometry(3.6, 2.15, 3.6), darkSteel);
-    ramFlange.position.set(0, 0.35, -24.8);
-    ramFlange.castShadow = true;
-    this.turntable.add(ramFlange);
-
-    // Chrome hydraulic piston rods bracing the hammerhead
-    for (const sx of [-1.25, 1.25]) {
-      const piston = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 3.4, 8), chromeMat);
-      piston.rotation.x = Math.PI / 2;
-      piston.position.set(sx, 0.95, -22.2);
-      this.turntable.add(piston);
+    for (const sx of [-0.22, 0.22]) {
+      const frontCable = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, cableLen, 6), cableMat);
+      frontCable.position.set(sx, 3.8, -11.8);
+      frontCable.rotation.x = Math.PI / 2 - Math.atan2(4.8, 23);
+      this.boomGroup.add(frontCable);
     }
 
-    // Glowing plasma-orange hydraulic overdrive coils
-    const hammerGlowMat = new THREE.MeshStandardMaterial({
-      color: 0xff9b28,
-      emissive: 0xff5a12,
-      emissiveIntensity: 0.45,
-      roughness: 0.25,
-    });
-    const ventBar = new THREE.Mesh(new THREE.BoxGeometry(3.78, 0.46, 2.6), hammerGlowMat);
-    ventBar.position.set(0, 0.35, -24.8);
-    this.turntable.add(ventBar);
+    // Aviation tip marker light
+    const tipBulb = new THREE.Mesh(new THREE.SphereGeometry(0.2, 10, 10), apexBeaconMat);
+    tipBulb.position.set(0, 2.08, -25.4);
+    this.boomGroup.add(tipBulb);
 
-    const upperCoil = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.24, 3.1), hammerGlowMat);
-    upperCoil.position.set(0, 1.62, -24.8);
-    this.turntable.add(upperCoil);
+    // =========================================================================
+    // RAW INDUSTRIAL RIVETED STEEL WRECKING-BEAM BUMPER (z = -22.4 to -26.8)
+    // =========================================================================
+    const beamCore = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.75, 4.6), weatheredSteel);
+    beamCore.position.set(0, 0.35, -24.7);
+    beamCore.castShadow = true;
+    this.boomGroup.add(beamCore);
 
-    this.hammerAnchor.position.set(0, 0.35, -24.8);
-    this.turntable.add(this.hammerAnchor);
+    // Heavy horizontal I-beam steel rubbing flanges
+    for (const sy of [-0.95, 0.35, 1.55]) {
+      const flange = new THREE.Mesh(new THREE.BoxGeometry(3.45, 0.34, 4.2), darkSteel);
+      flange.position.set(0, sy, -24.7);
+      flange.castShadow = true;
+      this.boomGroup.add(flange);
+    }
 
-    // Dynamic curved boom swing motion-blur ribbon!
-    const trailGeo = new THREE.RingGeometry(19.5, 26.8, 28, 1, -Math.PI * 0.5, 0.58);
-    trailGeo.rotateX(-Math.PI / 2);
-    const swingTrailMat = new THREE.MeshBasicMaterial({
-      color: 0xffaa38,
-      transparent: true,
-      opacity: 0.0,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const swingTrailMesh = new THREE.Mesh(trailGeo, swingTrailMat);
-    swingTrailMesh.position.y = 0.35;
-    this.turntable.add(swingTrailMesh);
+    // Scuffed yellow/black steel bumper cheek plates on both strike faces
+    for (const sx of [-1.45, 1.45]) {
+      const cheekPlate = new THREE.Mesh(new THREE.BoxGeometry(0.32, 2.25, 3.5), hazardMat);
+      cheekPlate.position.set(sx, 0.35, -24.7);
+      cheekPlate.castShadow = true;
+      this.boomGroup.add(cheekPlate);
+    }
+
+    // Diagonal steel gusset braces anchoring bumper to lattice chords
+    for (const sx of [-1.05, 1.05]) {
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.24, 3.8), rustIron);
+      brace.position.set(sx, 0.45, -21.4);
+      brace.rotation.y = sx > 0 ? 0.16 : -0.16;
+      this.boomGroup.add(brace);
+    }
+
+    // =========================================================================
+    // SLUNG MULTI-TON STEEL HOOK BLOCK & HANGING CHAINS (Centrifugal Sway!)
+    // =========================================================================
+    const trolley = new THREE.Mesh(new THREE.BoxGeometry(2.15, 0.45, 1.85), darkSteel);
+    trolley.position.set(0, -0.68, -23.4);
+    this.boomGroup.add(trolley);
+
+    this.hookPendulumGroup.position.set(0, -0.9, -23.4);
+    this.boomGroup.add(this.hookPendulumGroup);
+
+    // Twin wire-rope cables down to sheave block
+    for (const sx of [-0.42, 0.42]) {
+      const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 3.4, 6), cableMat);
+      rope.position.set(sx, -1.7, 0);
+      this.hookPendulumGroup.add(rope);
+    }
+
+    // Massive hazard-striped iron sheave block
+    const sheaveBlock = new THREE.Mesh(new THREE.BoxGeometry(1.25, 1.45, 0.92), hazardMat);
+    sheaveBlock.position.set(0, -3.55, 0);
+    sheaveBlock.castShadow = true;
+    this.hookPendulumGroup.add(sheaveBlock);
+
+    const sheaveBand = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.35, 1.02), darkSteel);
+    sheaveBand.position.set(0, -3.55, 0);
+    this.hookPendulumGroup.add(sheaveBand);
+
+    // Forged steel crane hook + dangling ballast chain loop
+    const hookShank = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.72, 8), rustIron);
+    hookShank.position.set(0, -4.55, 0);
+    this.hookPendulumGroup.add(hookShank);
+
+    const hookCurve = new THREE.Mesh(new THREE.TorusGeometry(0.45, 0.13, 8, 14, Math.PI * 1.35), rustIron);
+    hookCurve.position.set(0.15, -5.05, 0);
+    hookCurve.rotation.z = Math.PI * 0.85;
+    this.hookPendulumGroup.add(hookCurve);
+
+    // Twin warm halogen work lamps mounted on forward boom underside
+    const lampMat = new THREE.MeshBasicMaterial({ color: 0xffe4b0 });
+    for (const sx of [-0.85, 0.85]) {
+      const housing = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.24, 0.34), darkSteel);
+      housing.position.set(sx, -0.58, -5.4);
+      this.boomGroup.add(housing);
+      const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.18), lampMat);
+      lens.position.set(sx, -0.58, -5.58);
+      lens.rotation.y = Math.PI;
+      this.boomGroup.add(lens);
+    }
+
+    const jibWorkLight = new THREE.SpotLight(0xffdca0, 0, 44, Math.PI / 4, 0.45, 1.2);
+    jibWorkLight.position.set(0, -0.5, -5.6);
+    jibWorkLight.target.position.set(0, 0.2, -25.0);
+    this.boomGroup.add(jibWorkLight);
+    this.boomGroup.add(jibWorkLight.target);
 
     // =========================================================================
     // PANORAMIC OPERATOR CAB
@@ -274,6 +421,20 @@ export class TowerCrane {
     cabRoof.castShadow = true;
     cabGroup.add(cabRoof);
 
+    // Cab roof rotating industrial amber safety strobe
+    const strobeBase = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.16, 10), darkSteel);
+    strobeBase.position.set(0, 1.65, -0.75);
+    cabGroup.add(strobeBase);
+
+    const cabStrobeMat = new THREE.MeshBasicMaterial({ color: 0xff9b1e });
+    const strobeDome = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, 0.24, 10), cabStrobeMat);
+    strobeDome.position.set(0, 1.84, -0.75);
+    cabGroup.add(strobeDome);
+
+    const cabStrobeRotor = new THREE.Group();
+    cabStrobeRotor.position.set(0, 1.84, -0.75);
+    cabGroup.add(cabStrobeRotor);
+
     for (const sx of [-1.15, 1.15]) {
       for (const sz of [-1.42, 1.42]) {
         const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.55, 0.14), darkSteel);
@@ -286,7 +447,7 @@ export class TowerCrane {
     sideGlass.position.set(1.15, 0.2, 0);
     cabGroup.add(sideGlass);
 
-    // Operator dashboard console + LIVE animated canvas screen!
+    // Operator dashboard console + LIVE rugged industrial CRT monitor
     const dash = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.56, 0.72), darkSteel);
     dash.position.set(0, -0.72, -1.05);
     cabGroup.add(dash);
@@ -300,15 +461,29 @@ export class TowerCrane {
     cabGroup.add(dashScreen);
 
     const leverGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.54, 8);
+    const knobGeo = new THREE.SphereGeometry(0.065, 8, 8);
+
     const leftLever = new THREE.Mesh(leverGeo, yellowMat);
-    leftLever.position.set(-0.68, -0.35, -0.82);
+    leftLever.position.set(-0.72, -0.35, -0.82);
+    const leftKnob = new THREE.Mesh(knobGeo, darkSteel);
+    leftKnob.position.y = 0.28;
+    leftLever.add(leftKnob);
     cabGroup.add(leftLever);
 
     const rightLever = new THREE.Mesh(leverGeo, yellowMat);
-    rightLever.position.set(0.68, -0.35, -0.82);
+    rightLever.position.set(0.72, -0.35, -0.82);
+    const rightKnob = new THREE.Mesh(knobGeo, darkSteel);
+    rightKnob.position.y = 0.28;
+    rightLever.add(rightKnob);
     cabGroup.add(rightLever);
 
-    const cabInteriorLight = new THREE.PointLight(0xffa628, 0.6, 6);
+    // Mechanical slew brake hand-lever (red handle)
+    const brakeMat = new THREE.MeshStandardMaterial({ color: 0xb82e20, roughness: 0.45, metalness: 0.35 });
+    const brakeLever = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.48, 8), brakeMat);
+    brakeLever.position.set(-0.92, -0.4, -0.58);
+    cabGroup.add(brakeLever);
+
+    const cabInteriorLight = new THREE.PointLight(0xffa43c, 0.55, 6);
     cabInteriorLight.position.set(0, 0.9, -0.4);
     cabGroup.add(cabInteriorLight);
 
@@ -335,347 +510,395 @@ export class TowerCrane {
     return {
       leftLever,
       rightLever,
-      hammerGlowMat,
+      brakeLever,
       cabBeaconLight,
       cabInteriorLight,
       cabBeaconRing,
-      swingTrailMesh,
-      swingTrailMat,
+      cabStrobeRotor,
+      cabStrobeMat,
+      jibWorkLight,
       apexBeaconMat,
     };
   }
 
-  public triggerImpactRecoil(): void {
-    this.recoilAmp = 0.095;
-    this.recoilPhase = 0;
-  }
-
   public reset(): void {
-    this.yaw = 0;
-    this.prevYaw = 0;
-    this.angularVelocity = 0;
-    this.charge = 0;
-    this.isCharging = false;
-    this.reachedKnockout = false;
-    this.reachedOverdrive = false;
-    this.lockedWhipSign = null;
+    this.slewState = createInitialCraneSlewState(0);
+    this.prevEffectiveYaw = 0;
     this.isOccupied = false;
+    this.isCoastingCinematic = false;
     this.slewInput = 0;
-    this.whipCooldown = 0;
-    this.grazeCooldown = 0;
+    this.prevSlewInput = 0;
+    this.fullThrottle = false;
+    this.braking = false;
+    this.wasBraking = false;
+    this.wasLethalSpeed = false;
+    this.cabLookYaw = 0;
+    this.cabLookPitch = -0.05;
+    this.cabSwayRoll = 0;
+    this.cabSwayPitch = 0;
+    this.hookRoll = 0;
+    this.hookRollVel = 0;
+    this.hookPitch = 0;
+    this.hookPitchVel = 0;
     this.recoilAmp = 0;
+    this.scrapeFxCooldown = 0;
+    this.exhaustTimer = 0;
+    this.brakeSparkTimer = 0;
     this.fovKickSpring.reset();
     this.turntable.rotation.set(0, 0, 0);
+    this.boomGroup.rotation.set(0, 0, 0);
+    this.hookPendulumGroup.rotation.set(0, 0, 0);
     this.cabBeaconLight.intensity = 0;
     this.cabBeaconRing.visible = false;
-    this.swingTrailMat.opacity = 0;
+    this.jibWorkLight.intensity = 0;
+    this.audio.updateCraneAudio(false, 0, 0, false, false);
   }
 
   public enterCab(heliPos: THREE.Vector3): void {
     this.isOccupied = true;
-    this.charge = 0;
-    this.isCharging = false;
-    this.reachedKnockout = false;
-    this.reachedOverdrive = false;
-    this.lockedWhipSign = null;
-    this.grazeCooldown = 0;
-    this.angularVelocity = 0;
+    this.isCoastingCinematic = false;
+    this.slewInput = 0;
+    this.prevSlewInput = 0;
+    this.fullThrottle = false;
+    this.braking = false;
+    this.wasBraking = false;
+    this.wasLethalSpeed = false;
+    this.scrapeFxCooldown = 0;
+    this.cabLookYaw = 0.25;
+    this.cabLookPitch = -0.04;
     this.fovKickSpring.reset();
 
+    // Start the boom cleanly offset behind/beside the helicopter so it never spawns overlapping it
     const heliAngle = Math.atan2(-heliPos.x, -heliPos.z);
-    this.yaw = heliAngle - 0.65;
-    this.prevYaw = this.yaw;
-    this.turntable.rotation.y = this.yaw;
+    const startYaw = heliAngle - 0.95;
+    this.slewState = createInitialCraneSlewState(startYaw);
+    this.prevEffectiveYaw = startYaw;
+    this.turntable.rotation.y = startYaw;
+    this.boomGroup.rotation.y = 0;
+    this.jibWorkLight.intensity = 22;
   }
 
   public exitCab(): void {
     this.isOccupied = false;
-    this.isCharging = false;
-    this.reachedKnockout = false;
-    this.reachedOverdrive = false;
-    this.lockedWhipSign = null;
-    this.charge = 0;
-    this.swingTrailMat.opacity = 0;
-    this.audio.updateCraneAudio(false, 0, 0);
+    this.isCoastingCinematic = false;
+    this.slewInput = 0;
+    this.prevSlewInput = 0;
+    this.fullThrottle = false;
+    this.braking = false;
+    this.wasBraking = false;
+    this.jibWorkLight.intensity = 0;
+    this.audio.updateCraneAudio(false, 0, 0, false, false);
+  }
+
+  /**
+   * Transitions the crane into passive heavy coasting during CRASH_CINEMATIC so the
+   * 40-ton boom visibly decelerates, flexes, and shudders to a stop after impact.
+   */
+  public startCoastAfterKnockout(): void {
+    this.isOccupied = false;
+    this.isCoastingCinematic = true;
+    this.slewInput = 0;
+    this.fullThrottle = false;
+    this.braking = false;
   }
 
   public setSlewKeyInput(dir: number): void {
-    this.slewInput = dir;
-    if (dir !== 0) {
-      this.preferredWhipDir = dir > 0 ? 1 : -1;
-      if (this.isCharging) {
-        this.lockedWhipSign = this.preferredWhipDir;
-      }
+    const clamped = Math.max(-1, Math.min(1, dir));
+    if (this.isOccupied && clamped !== 0 && clamped !== this.prevSlewInput) {
+      const isReversal =
+        Math.abs(this.slewState.angularVelocity) > 0.2 &&
+        Math.sign(this.slewState.angularVelocity) !== Math.sign(clamped);
+      this.audio.playCraneClutchEngage(isReversal);
     }
+    this.prevSlewInput = clamped;
+    this.slewInput = clamped;
   }
 
-  public applyMouseSlew(dx: number): void {
+  public setThrottleHeld(held: boolean): void {
+    this.fullThrottle = this.isOccupied && held;
+  }
+
+  public setBrakeHeld(held: boolean): void {
+    const next = this.isOccupied && held;
+    if (next && !this.wasBraking && Math.abs(this.slewState.angularVelocity) > 0.14) {
+      this.audio.playCraneBrakeClamp();
+    }
+    this.wasBraking = next;
+    this.braking = next;
+  }
+
+  public applyCabLookDelta(dx: number, dy: number): void {
     if (!this.isOccupied) return;
-    const impulse = -dx * 0.0044;
-    this.angularVelocity = THREE.MathUtils.clamp(this.angularVelocity + impulse, -1.65, 1.65);
-    if (Math.abs(dx) > 1.5) this.preferredWhipDir = dx > 0 ? -1 : 1;
+    this.cabLookYaw = THREE.MathUtils.clamp(this.cabLookYaw - dx * 0.0021, -0.98, 0.98);
+    this.cabLookPitch = THREE.MathUtils.clamp(this.cabLookPitch - dy * 0.0018, -0.42, 0.48);
   }
 
-  public getPlannedWhipSign(heliPos: THREE.Vector3, dirOverride = 0): 1 | -1 {
-    if (dirOverride === 0 && this.lockedWhipSign !== null) {
-      return this.lockedWhipSign;
-    }
-    if (dirOverride === 0 && this.slewInput !== 0) {
-      return this.slewInput > 0 ? 1 : -1;
-    }
-
-    const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
-    let diff = heliYaw - this.yaw;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-
-    if (dirOverride !== 0) return diff >= 0 ? -1 : 1;
-    if (Math.abs(diff) > 0.08) return diff >= 0 ? 1 : -1;
-    return this.preferredWhipDir;
-  }
-
-  public setChargeHeld(held: boolean, heliPos: THREE.Vector3): void {
-    if (!this.isOccupied) return;
-    if (held && this.whipCooldown <= 0) {
-      if (!this.isCharging) {
-        this.reachedKnockout = this.charge >= CRANE_KNOCKOUT_CHARGE;
-        this.reachedOverdrive = this.charge >= CRANE_OVERDRIVE_CHARGE;
-        // Lock strike direction on press so it never flips unexpectedly mid-charge
-        this.lockedWhipSign = null;
-        this.lockedWhipSign = this.getPlannedWhipSign(heliPos, 0);
-      }
-      this.isCharging = true;
-    } else if (!held && this.isCharging) {
-      this.isCharging = false;
-      this.releasePowerSwat(heliPos, 0);
+  /**
+   * Applies conservation-of-momentum deceleration + torsional steel truss recoil on contact.
+   */
+  public applyImpactRecoil(transfer: ImpactMomentumTransfer, isKnockout: boolean): void {
+    this.slewState = {
+      ...this.slewState,
+      angularVelocity: transfer.nextCraneAngularVelocity,
+      boomFlexVelocity: this.slewState.boomFlexVelocity + transfer.boomFlexVelocityKick,
+    };
+    this.recoilAmp = isKnockout ? 0.085 : 0.036;
+    this.recoilPhase = 0;
+    this.fovKickSpring.impulse(isKnockout ? 28 : 10);
+    if (!isKnockout) {
+      this.scrapeFxCooldown = 0.42;
     }
   }
 
-  public triggerReverseWhip(heliPos: THREE.Vector3): void {
-    if (!this.isOccupied || this.whipCooldown > 0) return;
-    this.isCharging = false;
-    this.lockedWhipSign = null;
-    this.releasePowerSwat(heliPos, -1);
+  public canPlayScrapeFx(): boolean {
+    return this.scrapeFxCooldown <= 0;
   }
 
-  private releasePowerSwat(heliPos: THREE.Vector3, dirOverride: number): void {
-    const whipSign = this.getPlannedWhipSign(heliPos, dirOverride);
-    const release = computeCraneSwatRelease(this.charge);
-
-    this.angularVelocity = release.angularSpeed * whipSign;
-    this.charge = 0;
-    this.reachedKnockout = false;
-    this.reachedOverdrive = false;
-    this.lockedWhipSign = null;
-    this.whipCooldown = 0.34;
-    this.grazeCooldown = 0;
-
-    this.audio.playCraneWhipRelease(release.tier);
-    this.fovKickSpring.impulse(
-      release.tier === 'overdrive' ? 52 : release.tier === 'knockout' ? 36 : 16
-    );
-
-    if (release.tier !== 'graze') {
-      const hp = new THREE.Vector3();
-      this.hammerAnchor.getWorldPosition(hp);
-      this.effects.spawnSparks(
-        hp,
-        release.tier === 'overdrive' ? 28 : 14,
-        release.tier === 'overdrive' ? 0xfff0b0 : 0xffaa38,
-        18
-      );
-    }
-  }
-
-  public notifyGrazeHit(): void {
-    this.grazeCooldown = 0.55;
+  public consumeScrapeFxCooldown(): void {
+    this.scrapeFxCooldown = 0.42;
   }
 
   public isHeliInStrikeRange(heliPos: THREE.Vector3): boolean {
     const horizDist = Math.hypot(heliPos.x - this.pivotPos.x, heliPos.z - this.pivotPos.z);
     const dy = Math.abs(heliPos.y - this.pivotPos.y);
-    return horizDist >= this.boomMinR - 3 && horizDist <= this.boomMaxR + 3.5 && dy <= 5.5;
+    return horizDist >= this.boomMinR - 3 && horizDist <= this.boomMaxR + 3.5 && dy <= 5.8;
+  }
+
+  /**
+   * Unconditional hard solid collision check against the full crane boom (forward jib +
+   * rear counterweight) and central mast. Call every frame when helicopter is not crashing.
+   */
+  public resolveSolidCollision(
+    prevHeliPos: THREE.Vector3,
+    heliPos: THREE.Vector3,
+    heliRadius = 4.6
+  ): SolidBoomResolution {
+    return resolveBoomSolidCollision({
+      pivot: { x: this.pivotPos.x, y: this.pivotPos.y + 0.35, z: this.pivotPos.z },
+      boomYaw: this.effectiveBoomYaw,
+      rBack: this.boomBackR,
+      rFront: this.boomMaxR,
+      boomRadius: this.boomHalfThickness,
+      mastRadius: this.mastRadius,
+      mastMaxY: this.mastMaxY,
+      prevTargetCenter: { x: prevHeliPos.x, y: prevHeliPos.y, z: prevHeliPos.z },
+      targetCenter: { x: heliPos.x, y: heliPos.y, z: heliPos.z },
+      targetRadius: heliRadius,
+    });
   }
 
   public update(
     dt: number,
     timeSec: number,
     camera: THREE.PerspectiveCamera,
+    prevHeliPos: THREE.Vector3,
     heliPos: THREE.Vector3,
+    heliVel: THREE.Vector3,
     highlightCrane: boolean,
     checkCollision: boolean,
     trauma: TraumaSample
   ): BoomSweepHit | null {
-    // Blinking aviation obstruction light
+    // Blinking aviation obstruction lights
     const blink = Math.sin(timeSec * 3.6) > 0.58;
     this.apexBeaconMat.color.setHex(blink ? 0xff4030 : 0x38100d);
 
-    // Damped structural recoil vibration after swat impact
+    // Cab roof amber safety strobe when active or unlocked
+    const strobeOn = this.isOccupied || highlightCrane;
+    const strobePulse = strobeOn && Math.sin(timeSec * 13.5) > 0.15;
+    this.cabStrobeMat.color.setHex(strobePulse ? 0xffb830 : 0x4c2d0c);
+    this.cabStrobeRotor.rotation.y += dt * 9.0;
+
+    // Damped structural recoil vibration after impact
     if (this.recoilAmp > 0.001) {
-      this.recoilPhase += dt * 36;
-      this.recoilAmp *= Math.max(0, 1 - dt * 3.8);
-      this.turntable.rotation.x = Math.sin(this.recoilPhase) * this.recoilAmp * 0.45;
-      this.turntable.rotation.z = Math.cos(this.recoilPhase * 1.15) * this.recoilAmp;
+      this.recoilPhase += dt * 28;
+      this.recoilAmp *= Math.max(0, 1 - dt * 3.2);
     } else {
-      this.turntable.rotation.x = 0;
-      this.turntable.rotation.z = 0;
+      this.recoilAmp = 0;
     }
 
     // Highlight beacon when unlocked
-    this.cabBeaconRing.visible = highlightCrane && !this.isOccupied;
-    if (highlightCrane && !this.isOccupied) {
-      this.cabBeaconLight.intensity = 4.2 + Math.sin(timeSec * 6.5) * 2.2;
-      this.cabBeaconRing.scale.setScalar(1.0 + Math.sin(timeSec * 5.0) * 0.14);
+    this.cabBeaconRing.visible = highlightCrane && !this.isOccupied && !this.isCoastingCinematic;
+    if (this.cabBeaconRing.visible) {
+      this.cabBeaconLight.intensity = 4.0 + Math.sin(timeSec * 6.0) * 2.0;
+      this.cabBeaconRing.scale.setScalar(1.0 + Math.sin(timeSec * 4.8) * 0.14);
     } else {
       this.cabBeaconLight.intensity = 0;
     }
 
-    if (this.whipCooldown > 0) this.whipCooldown = Math.max(0, this.whipCooldown - dt);
-    if (this.grazeCooldown > 0) this.grazeCooldown = Math.max(0, this.grazeCooldown - dt);
-    this.prevYaw = this.yaw;
+    if (this.scrapeFxCooldown > 0) {
+      this.scrapeFxCooldown = Math.max(0, this.scrapeFxCooldown - dt);
+    }
 
-    const plannedSign = this.getPlannedWhipSign(heliPos);
-
-    // Live dashboard update
-    const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
-    let relYaw = heliYaw - this.yaw;
-    while (relYaw > Math.PI) relYaw -= Math.PI * 2;
-    while (relYaw < -Math.PI) relYaw += Math.PI * 2;
-    this.dashDisplay.update(
-      this.charge,
-      relYaw,
-      this.isHeliInStrikeRange(heliPos),
-      this.isOccupied,
-      timeSec,
-      plannedSign
-    );
-
+    this.prevEffectiveYaw = this.effectiveBoomYaw;
     const fovKick = this.fovKickSpring.step(dt);
 
-    if (this.isOccupied) {
-      // Always allow smooth A/D slewing — even while charging — so aiming never feels locked!
-      if (this.slewInput !== 0) {
-        this.angularVelocity += this.slewInput * 4.6 * dt;
-        if (Math.abs(this.angularVelocity) < 1.85) {
-          this.angularVelocity = THREE.MathUtils.clamp(this.angularVelocity, -1.8, 1.8);
-        }
-      }
+    // Step crane rotational dynamics
+    if (this.isOccupied || this.isCoastingCinematic) {
+      this.slewState = stepCraneSlew(this.slewState, {
+        slewDir: this.isOccupied ? this.slewInput : 0,
+        fullThrottle: this.isOccupied && this.fullThrottle,
+        braking: this.isOccupied && this.braking,
+        dt,
+      });
 
-      if (this.isCharging) {
-        // Snappy charge cadence: ~0.30s to 50% KO line, ~0.60s to 100% Overdrive
-        this.charge = Math.min(1, this.charge + dt * 1.65);
-        // Gentle damping so manual mouse/key adjustments remain responsive while charging
-        this.angularVelocity *= Math.max(0, 1 - dt * 3.2);
+      const omega = this.slewState.angularVelocity;
+      const accel = this.slewState.angularAcceleration;
 
-        if (!this.reachedKnockout && this.charge >= CRANE_KNOCKOUT_CHARGE) {
-          this.reachedKnockout = true;
-          this.audio.playCraneChargeReady('knockout');
-          this.fovKickSpring.impulse(-8);
-          const hp = new THREE.Vector3();
-          this.hammerAnchor.getWorldPosition(hp);
-          this.effects.spawnSparks(hp, 12, 0xffaa38, 12);
-        }
-        if (!this.reachedOverdrive && this.charge >= CRANE_OVERDRIVE_CHARGE) {
-          this.reachedOverdrive = true;
-          this.audio.playCraneChargeReady('overdrive');
-          this.fovKickSpring.impulse(-12);
-          const hp = new THREE.Vector3();
-          this.hammerAnchor.getWorldPosition(hp);
-          this.effects.spawnSparks(hp, 24, 0xfff0b2, 16);
-        }
+      // Inertial cab tilt/sway reacting to torque & braking
+      const targetSwayRoll = THREE.MathUtils.clamp(-accel * 0.022 - omega * 0.014, -0.065, 0.065);
+      const targetSwayPitch = THREE.MathUtils.clamp(Math.abs(accel) * 0.008, -0.025, 0.025);
+      const swayEase = expDecayFactor(7.5, dt);
+      this.cabSwayRoll += (targetSwayRoll - this.cabSwayRoll) * swayEase;
+      this.cabSwayPitch += (targetSwayPitch - this.cabSwayPitch) * swayEase;
 
-        // Emit electric/hydraulic overdrive sparks off hammerhead while charging
-        this.sparkTimer -= dt;
-        if (this.charge > 0.25 && this.sparkTimer <= 0) {
-          this.sparkTimer = this.charge >= CRANE_OVERDRIVE_CHARGE ? 0.035 : 0.085 - this.charge * 0.045;
-          const hp = new THREE.Vector3();
-          this.hammerAnchor.getWorldPosition(hp);
-          this.effects.spawnSparks(
-            hp,
-            Math.round(3 + this.charge * 6),
-            this.charge >= CRANE_OVERDRIVE_CHARGE ? 0xfff0a8 : 0xffc652,
-            9 + this.charge * 9
-          );
-        }
-      } else {
-        const damping = Math.abs(this.angularVelocity) > 2.2 ? 1.65 : 3.4;
-        this.angularVelocity *= Math.max(0, 1 - damping * dt);
-      }
+      // Multi-ton hanging hook block pendulum sway (tangential lag + outward centrifugal flare!)
+      const rHook = 23.4;
+      const targetHookRoll = THREE.MathUtils.clamp(accel * 0.24 + omega * 0.18, -0.58, 0.58);
+      const centrifugal = (omega * omega * rHook) / 9.81; // g-force outward
+      const targetHookPitch = THREE.MathUtils.clamp(Math.atan(centrifugal * 0.28), 0, 0.62);
 
-      this.yaw += this.angularVelocity * dt;
-      this.turntable.rotation.y = this.yaw;
+      const hookStiff = 12.5;
+      const hookDamp = 2.6;
+      this.hookRollVel += ((targetHookRoll - this.hookRoll) * hookStiff - this.hookRollVel * hookDamp) * dt;
+      this.hookRoll = THREE.MathUtils.clamp(this.hookRoll + this.hookRollVel * dt, -0.72, 0.72);
+      this.hookPitchVel += ((targetHookPitch - this.hookPitch) * hookStiff - this.hookPitchVel * hookDamp) * dt;
+      this.hookPitch = THREE.MathUtils.clamp(this.hookPitch + this.hookPitchVel * dt, -0.35, 0.72);
 
-      // Dynamic boom swing motion-blur ribbon
-      const absVel = Math.abs(this.angularVelocity);
-      if (absVel > 1.35) {
-        this.swingTrailMat.opacity = Math.min(0.55, (absVel - 1.35) * 0.18);
-        this.swingTrailMat.color.setHex(absVel > 4.2 ? 0xfff0a6 : 0xffaa38);
-        this.swingTrailMesh.scale.x = this.angularVelocity >= 0 ? -1 : 1;
-        this.swingTrailMesh.rotation.y = this.angularVelocity >= 0 ? 0.08 : -0.08;
-      } else {
-        this.swingTrailMat.opacity = Math.max(0, this.swingTrailMat.opacity - dt * 2.5);
-      }
-
-      // Animate interior levers, cab warning light & hammer glow
-      const leverTilt = THREE.MathUtils.clamp(-this.angularVelocity * 0.25, -0.55, 0.55);
-      this.leftLever.rotation.x = -this.charge * 0.72 + leverTilt * 0.3;
-      this.rightLever.rotation.x = -this.charge * 0.72 - leverTilt * 0.3;
-      this.hammerGlowMat.emissiveIntensity =
-        0.55 +
-        this.charge * 5.2 +
-        (this.charge >= CRANE_OVERDRIVE_CHARGE ? Math.sin(timeSec * 28) * 1.4 : 0) +
-        Math.min(3.5, absVel * 0.9);
-      this.cabInteriorLight.intensity =
-        0.6 + this.charge * (2.2 + Math.sin(timeSec * 22) * 0.9);
-
-      this.audio.updateCraneAudio(true, this.angularVelocity, this.charge);
-
-      const chargeRumble = this.charge * (this.charge >= CRANE_OVERDRIVE_CHARGE ? 0.07 : 0.04);
-      const rumbleX = (Math.random() - 0.5) * chargeRumble;
-      const rumbleY = (Math.random() - 0.5) * chargeRumble;
-      const rumbleZ = (Math.random() - 0.5) * chargeRumble;
-
-      // Subtle FOV pull while charging -> crisp expansion on whip release
-      const baseFov = this.isCharging ? 84 - this.charge * 5.0 : 84 + Math.min(8, absVel * 1.9);
-      camera.fov += (baseFov - camera.fov) * expDecayFactor(12, dt);
-      camera.fov = THREE.MathUtils.clamp(camera.fov + fovKick * 0.32, 74, 102);
-      camera.updateProjectionMatrix();
-
-      const localEye = new THREE.Vector3(2.15, 0.65, -1.25);
-      const worldEye = localEye.applyMatrix4(this.turntable.matrixWorld);
-      camera.position.set(
-        worldEye.x + trauma.posX + rumbleX,
-        worldEye.y + trauma.posY + rumbleY,
-        worldEye.z + trauma.posZ + rumbleZ
+      this.turntable.rotation.set(
+        Math.sin(this.recoilPhase) * this.recoilAmp * 0.45 + this.cabSwayPitch,
+        this.slewState.yaw,
+        Math.cos(this.recoilPhase * 1.15) * this.recoilAmp + this.cabSwayRoll
       );
-      camera.rotation.order = 'YXZ';
-      camera.rotation.y = this.yaw + 0.04 + trauma.rotYaw;
-      camera.rotation.x = -0.05 + trauma.rotPitch;
-      camera.rotation.z =
-        THREE.MathUtils.clamp(-this.angularVelocity * 0.032, -0.14, 0.14) + trauma.rotRoll;
+      this.boomGroup.rotation.y = this.slewState.boomFlex;
+      this.hookPendulumGroup.rotation.set(this.hookPitch, 0, this.hookRoll);
 
-      // Only register boom hits when swinging purposefully (never while gently aiming or on graze cooldown)
-      if (checkCollision && absVel > 1.2 && this.grazeCooldown <= 0) {
+      // Diesel exhaust smoke puffs from rear stack scaled by dieselLoad
+      this.exhaustTimer -= dt;
+      if (this.exhaustTimer <= 0) {
+        const load = this.slewState.dieselLoad;
+        this.exhaustTimer = THREE.MathUtils.lerp(0.32, 0.055, load);
+        const ep = new THREE.Vector3();
+        this.exhaustAnchor.getWorldPosition(ep);
+        const exhaustColor = load > 0.65 ? 0x17191f : 0x3b3f48;
+        this.effects.spawnSmoke(ep, exhaustColor, 0.55 + load * 0.85, 2.2 + load * 2.8, 1.0 + load * 0.8, false);
+      }
+
+      // Brake sparks at slewing ring when clamping heavy momentum
+      if (this.isOccupied && this.braking && Math.abs(omega) > 0.35) {
+        this.brakeSparkTimer -= dt;
+        if (this.brakeSparkTimer <= 0) {
+          this.brakeSparkTimer = 0.065;
+          const sp = new THREE.Vector3();
+          this.slewRingAnchor.getWorldPosition(sp);
+          this.effects.spawnSparks(sp, 5, 0xffaa38, 7);
+        }
+      }
+
+      // Subtle tachometer relay click when crossing lethal tip speed
+      const telemetry = this.getTelemetry();
+      if (this.isOccupied) {
+        if (telemetry.isLethalMomentum && !this.wasLethalSpeed) {
+          this.audio.playCraneLethalMomentum();
+        }
+        this.wasLethalSpeed = telemetry.isLethalMomentum;
+      }
+
+      // Diegetic cab levers
+      const targetLeft = this.slewInput * 0.42 + (this.fullThrottle ? -0.22 : 0);
+      const targetRight = -this.slewInput * 0.42 + (this.fullThrottle ? -0.22 : 0);
+      const targetBrake = this.braking ? 0.58 : -0.1;
+      const leverEase = expDecayFactor(14, dt);
+      this.leftLever.rotation.x += (targetLeft - this.leftLever.rotation.x) * leverEase;
+      this.rightLever.rotation.x += (targetRight - this.rightLever.rotation.x) * leverEase;
+      this.brakeLever.rotation.x += (targetBrake - this.brakeLever.rotation.x) * leverEase;
+
+      this.cabInteriorLight.intensity = 0.55 + (this.braking ? 0.45 : this.slewState.dieselLoad * 0.35);
+
+      // Industrial diesel + slewing ring + brake audio
+      this.audio.updateCraneAudio(
+        this.isOccupied || (this.isCoastingCinematic && Math.abs(omega) > 0.08),
+        omega,
+        this.slewState.dieselLoad,
+        this.isOccupied && this.braking,
+        this.isOccupied && this.fullThrottle
+      );
+
+      // Live rugged industrial CRT cab monitor
+      const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
+      let relYaw = heliYaw - this.effectiveBoomYaw;
+      while (relYaw > Math.PI) relYaw -= Math.PI * 2;
+      while (relYaw < -Math.PI) relYaw += Math.PI * 2;
+      this.dashDisplay.update(
+        telemetry.momentumFrac,
+        telemetry.tipSpeedKmh,
+        omega,
+        relYaw,
+        this.isHeliInStrikeRange(heliPos),
+        this.isOccupied,
+        this.braking,
+        this.fullThrottle,
+        timeSec
+      );
+
+      this.turntable.updateMatrixWorld(true);
+
+      // First-person cab camera with mouse free-look + mechanical diesel/brake vibration
+      if (this.isOccupied) {
+        const vibMag =
+          0.008 +
+          this.slewState.dieselLoad * (this.fullThrottle ? 0.026 : 0.015) +
+          (this.braking && Math.abs(omega) > 0.15 ? 0.032 : 0);
+        const vibX = Math.sin(timeSec * 52) * vibMag;
+        const vibY = Math.cos(timeSec * 67) * vibMag;
+
+        const baseFov = 82 + Math.min(4.5, Math.abs(omega) * 2.5);
+        camera.fov += (baseFov - camera.fov) * expDecayFactor(8, dt);
+        camera.fov = THREE.MathUtils.clamp(camera.fov + fovKick * 0.25, 75, 94);
+        camera.updateProjectionMatrix();
+
+        const localEye = new THREE.Vector3(2.15, 0.65, -1.22);
+        const worldEye = localEye.applyMatrix4(this.turntable.matrixWorld);
+        camera.position.set(
+          worldEye.x + trauma.posX + vibX,
+          worldEye.y + trauma.posY + vibY,
+          worldEye.z + trauma.posZ
+        );
+        camera.rotation.order = 'YXZ';
+        camera.rotation.y = this.slewState.yaw + this.cabLookYaw + trauma.rotYaw;
+        camera.rotation.x = this.cabLookPitch + this.cabSwayPitch + trauma.rotPitch;
+        camera.rotation.z = this.cabSwayRoll + trauma.rotRoll;
+      }
+
+      // Swept boom collision check — ALWAYS active during CRANE_SWAT regardless of speed (even 0!)
+      if (checkCollision) {
         return checkSweptBoomHit({
           pivot: { x: this.pivotPos.x, y: this.pivotPos.y + 0.35, z: this.pivotPos.z },
-          rMin: this.boomMinR,
+          rMin: this.boomBackR,
           rMax: this.boomMaxR,
           boomRadius: this.boomHalfThickness,
-          prevYaw: this.prevYaw,
-          currYaw: this.yaw,
-          angularVelocity: this.angularVelocity,
+          prevYaw: this.prevEffectiveYaw,
+          currYaw: this.effectiveBoomYaw,
+          angularVelocity: omega,
+          prevTargetCenter: { x: prevHeliPos.x, y: prevHeliPos.y, z: prevHeliPos.z },
           targetCenter: { x: heliPos.x, y: heliPos.y, z: heliPos.z },
-          targetRadius: 4.7,
-          knockoutSpeedMs: CRANE_KNOCKOUT_SPEED_MS,
-          overdriveSpeedMs: CRANE_OVERDRIVE_SPEED_MS,
+          targetVelocity: { x: heliVel.x, y: heliVel.y, z: heliVel.z },
+          targetRadius: 4.6,
+          lethalSpeedMs: CRANE_LETHAL_SPEED_MS,
+          crushingSpeedMs: CRANE_CRUSHING_SPEED_MS,
         });
       }
     } else {
-      this.yaw = Math.sin(timeSec * 0.12) * 0.18;
-      this.turntable.rotation.y = this.yaw;
-      this.hammerGlowMat.emissiveIntensity = highlightCrane ? 1.5 + Math.sin(timeSec * 7) * 0.9 : 0.4;
-      this.swingTrailMat.opacity = 0;
-      this.audio.updateCraneAudio(false, 0, 0);
+      // Unoccupied idle: crane sits still (grounded stationary mass — no goofy sway)
+      this.turntable.rotation.set(0, this.slewState.yaw, 0);
+      this.boomGroup.rotation.y = 0;
+      this.hookPendulumGroup.rotation.set(0, 0, Math.sin(timeSec * 0.9) * 0.025);
+      this.audio.updateCraneAudio(false, 0, 0, false, false);
+
+      const heliYaw = Math.atan2(-heliPos.x, -heliPos.z);
+      let relYaw = heliYaw - this.effectiveBoomYaw;
+      while (relYaw > Math.PI) relYaw -= Math.PI * 2;
+      while (relYaw < -Math.PI) relYaw += Math.PI * 2;
+      this.dashDisplay.update(0, 0, 0, relYaw, false, false, false, false, timeSec);
     }
 
     return null;

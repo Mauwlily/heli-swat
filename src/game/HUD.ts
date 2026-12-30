@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CRANE_KNOCKOUT_CHARGE, CRANE_OVERDRIVE_CHARGE } from './swatMath';
+import type { CraneTelemetry } from './TowerCrane';
 import type { FuseState, GamePhase, RunStats, WaypointItem } from './types';
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -172,9 +172,8 @@ export class GameHUD {
     damageArcTimer: number,
     damageArcRad: number,
     launcherLock: number,
-    craneCharge: number,
+    craneTelemetry: CraneTelemetry,
     craneInRange: boolean,
-    craneWhipSign: 1 | -1,
     camera: THREE.PerspectiveCamera,
     heliWorldPos: THREE.Vector3,
     waypoints: WaypointItem[]
@@ -279,7 +278,7 @@ export class GameHUD {
         this.objectiveBanner.textContent = 'HELI CRIPPLED! CLIMB THE CENTRAL TOWER CRANE TO THE CAB!';
         break;
       case 'CRANE_SWAT':
-        this.objectiveBanner.textContent = 'HOLD [LMB] PAST 50% KO LINE (90% OVERDRIVE) AND RELEASE TO SWAT!';
+        this.objectiveBanner.textContent = 'SLEW [A/D] TO BUILD MOMENTUM — LEAD & INTERCEPT THE GUNSHIP!';
         break;
       case 'CRASH_CINEMATIC':
         this.objectiveBanner.textContent = 'DIRECT HIT — WATCH IT BURN!';
@@ -342,28 +341,48 @@ export class GameHUD {
       }
     }
 
-    // Tower Crane Torque Gauge
+    // Tower Crane Industrial Slew Momentum Gauge
     if (phase === 'CRANE_SWAT') {
-      const pct = Math.round(craneCharge * 100);
-      const isOverdrive = craneCharge >= CRANE_OVERDRIVE_CHARGE;
-      const isKoArmed = craneCharge >= CRANE_KNOCKOUT_CHARGE;
+      const pct = Math.round(craneTelemetry.momentumFrac * 100);
+      const kmh = Math.round(craneTelemetry.tipSpeedKmh);
+      const omega = craneTelemetry.angularVelocity;
+      const isLethal = craneTelemetry.isLethalMomentum;
+      const isCrushing = craneTelemetry.isCrushingMomentum;
+      const isBraking = craneTelemetry.isBraking;
 
-      this.craneChargePct.textContent = `${pct}%`;
+      this.craneChargePct.textContent = `${kmh} KM/H`;
       this.craneChargeFill.style.width = `${pct}%`;
-      this.craneWhipDir.textContent = craneWhipSign > 0 ? '\u25C0 SWAT LEFT' : 'SWAT RIGHT \u25B6';
-      this.craneGaugeWrap.classList.toggle('ko-armed', isKoArmed && !isOverdrive);
-      this.craneGaugeWrap.classList.toggle('overdrive-armed', isOverdrive);
 
-      if (isOverdrive && craneInRange) {
-        this.craneRangeHint.textContent = 'OVERDRIVE MAX — RELEASE FOR MEGA SWAT!!';
-      } else if (isKoArmed && craneInRange) {
-        this.craneRangeHint.textContent = 'KO ARMED & IN RANGE — RELEASE [LMB] TO SWAT!';
-      } else if (craneInRange) {
-        this.craneRangeHint.textContent = 'IN STRIKE ARC — HOLD [LMB] PAST 50% KO LINE!';
+      if (isBraking) {
+        this.craneWhipDir.textContent = 'BRAKE LOCK';
+      } else if (Math.abs(omega) < 0.08) {
+        this.craneWhipDir.textContent = 'SLEW IDLE';
+      } else if (omega > 0) {
+        this.craneWhipDir.textContent = craneTelemetry.isFullThrottle
+          ? '\u25C0 CCW FULL THROTTLE'
+          : '\u25C0 SLEWING LEFT';
       } else {
-        this.craneRangeHint.textContent = 'TRACKING HELI... WIND UP OVERDRIVE AS IT DRIFTS IN!';
+        this.craneWhipDir.textContent = craneTelemetry.isFullThrottle
+          ? 'CW FULL THROTTLE \u25B6'
+          : 'SLEWING RIGHT \u25B6';
       }
-      this.craneRangeHint.classList.toggle('in-range', craneInRange);
+
+      this.craneGaugeWrap.classList.toggle('ko-armed', isLethal && !isCrushing && !isBraking);
+      this.craneGaugeWrap.classList.toggle('crushing-armed', isCrushing && !isBraking);
+      this.craneGaugeWrap.classList.toggle('brake-engaged', isBraking);
+
+      if (isBraking) {
+        this.craneRangeHint.textContent = 'MECHANICAL SLEW BRAKE CLAMPED — RELEASE TO WIND UP!';
+      } else if (isCrushing && craneInRange) {
+        this.craneRangeHint.textContent = 'CRUSHING MOMENTUM — HOLD LINE THROUGH TARGET!';
+      } else if (isLethal && craneInRange) {
+        this.craneRangeHint.textContent = 'LETHAL MASS ARMED — SWING INTO THE GUNSHIP!';
+      } else if (craneInRange) {
+        this.craneRangeHint.textContent = 'IN STRIKE ZONE — BUILD MORE SWING MOMENTUM [A / D]!';
+      } else {
+        this.craneRangeHint.textContent = 'WIND UP ACROSS AN ARC — USE MOUSE TO TRACK THROUGH CAB GLASS';
+      }
+      this.craneRangeHint.classList.toggle('in-range', craneInRange && isLethal && !isBraking);
     }
 
     // 3D Projected Waypoints (pooled DOM nodes — zero per-frame allocations)

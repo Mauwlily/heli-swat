@@ -98,31 +98,31 @@
         <!-- Tower Crane Cab HUD -->
         <div id="crane-hud" class="hidden">
           <div class="crane-top-hint">
-            <div class="crane-mode-title">TOWER CRANE CAB — BOOM OVERDRIVE</div>
+            <div class="crane-mode-title">TOWER CRANE CAB — MANUAL SLEW DRIVE</div>
             <div class="crane-controls">
-              <span>[A / D or MOUSE] SLEW BOOM</span>
-              <span>[HOLD LMB] CHARGE OVERDRIVE</span>
-              <span>[RELEASE LMB] POWER SWAT!</span>
-              <span>[RMB] REVERSE WHIP</span>
+              <span>[A / D] SLEW BOOM</span>
+              <span>[MOUSE] CAB LOOK</span>
+              <span>[SHIFT / LMB] FULL THROTTLE</span>
+              <span>[SPACE / RMB] SLEW BRAKE</span>
             </div>
           </div>
           <div class="crane-gauge-wrap" id="crane-gauge-wrap">
             <div class="crane-gauge-labels">
-              <span>HYDRAULIC TORQUE</span>
-              <span id="crane-whip-dir">SWAT RIGHT &#9654;</span>
-              <span id="crane-charge-pct">0%</span>
+              <span>SWING MOMENTUM</span>
+              <span id="crane-whip-dir">SLEW IDLE</span>
+              <span id="crane-charge-pct">0 KM/H</span>
             </div>
             <div class="crane-gauge-track">
               <div class="crane-ovr-zone"></div>
               <div id="crane-charge-fill"></div>
-              <div class="crane-ko-marker" title="50% Knockout Threshold"></div>
+              <div class="crane-ko-marker" title="Lethal Impact Momentum Threshold"></div>
             </div>
             <div class="crane-scale-ticks">
-              <span>0%</span>
-              <span class="tick-ko">50% KO LINE</span>
-              <span class="tick-ovr">90% OVERDRIVE</span>
+              <span>0 KM/H</span>
+              <span class="tick-ko">LETHAL MASS (76 KM/H)</span>
+              <span class="tick-ovr">CRUSHING</span>
             </div>
-            <div id="crane-range-hint">WAIT FOR THE WONKY HELI TO DRIFT INTO BOOM RANGE!</div>
+            <div id="crane-range-hint">WIND UP ACROSS AN ARC — USE MOUSE TO TRACK THROUGH CAB GLASS</div>
           </div>
         </div>
 
@@ -188,7 +188,7 @@
             </div>
             <div class="brief-item">
               <strong>03. SWAT IT DOWN</strong>
-              <span>After 4 fuses pop, climb the central crane, charge (<kbd>HOLD LMB</kbd>), and release to smash it!</span>
+              <span>After 4 fuses pop, climb the central crane, wind up slewing momentum (<kbd>A</kbd>/<kbd>D</kbd>), and smash it down!</span>
             </div>
           </div>
           <button id="btn-start" class="primary-btn">DEPLOY TO DOCKYARD</button>
@@ -220,7 +220,7 @@
               <strong id="stat-time">00:00</strong>
             </div>
             <div class="stat-box">
-              <span class="stat-label">SWAT IMPACT SPEED</span>
+              <span class="stat-label">SWAT CLOSING SPEED</span>
               <strong id="stat-swat">0 km/h</strong>
             </div>
             <div class="stat-box">

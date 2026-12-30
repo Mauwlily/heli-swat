@@ -722,23 +722,26 @@ export class CraneDashDisplay {
     const [canvas, ctx] = makeCanvas(512, 192);
     this.ctx = ctx;
     this.texture = finalizeTexture(canvas, 1, 1, true, false);
-    this.update(0, 0, false, false, 0);
+    this.update(0, 0, 0, 0, false, false, false, false, 0);
   }
 
   public update(
-    charge: number,
+    momentumFrac: number,
+    tipSpeedKmh: number,
+    angularVelocity: number,
     heliRelYaw: number,
     inRange: boolean,
     occupied: boolean,
-    timeSec: number,
-    whipSign: 1 | -1 = 1
+    braking: boolean,
+    fullThrottle: boolean,
+    timeSec: number
   ): void {
     const ctx = this.ctx;
-    ctx.fillStyle = '#0d1218';
+    ctx.fillStyle = '#0c1012';
     ctx.fillRect(0, 0, 512, 192);
 
-    // Subtle scan grid
-    ctx.strokeStyle = 'rgba(255, 178, 56, 0.14)';
+    // Subtle rugged CRT amber/olive scan grid
+    ctx.strokeStyle = 'rgba(214, 154, 48, 0.13)';
     ctx.lineWidth = 1;
     for (let x = 0; x < 512; x += 32) {
       ctx.beginPath();
@@ -753,108 +756,122 @@ export class CraneDashDisplay {
       ctx.stroke();
     }
 
-    // Left: circular strike-arc radar
+    const lethalFrac = 21 / (1.56 * 24); // ~0.56
+    const isLethal = momentumFrac >= lethalFrac;
+
+    // Left: circular industrial slew-arc radar
     const rx = 102;
     const ry = 96;
     const rr = 68;
-    ctx.strokeStyle = inRange ? '#54f0a0' : '#ffaa2e';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = inRange ? '#68c982' : '#c98e2b';
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
     ctx.arc(rx, ry, rr, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Boom forward line (top)
-    ctx.strokeStyle = '#ffd978';
+    // Inner range reference ring
+    ctx.strokeStyle = 'rgba(201, 142, 43, 0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(rx, ry, rr * 0.52, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Dynamic angular velocity sweep arc showing live rotational momentum
+    if (Math.abs(angularVelocity) > 0.08) {
+      const sweepSpan = Math.min(Math.PI * 0.75, Math.abs(angularVelocity) * 0.95);
+      const startA = -Math.PI / 2;
+      const endA = angularVelocity > 0 ? startA - sweepSpan : startA + sweepSpan;
+      ctx.strokeStyle = isLethal ? '#68e292' : '#e09a32';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.arc(rx, ry, rr - 10, startA, endA, angularVelocity > 0);
+      ctx.stroke();
+    }
+
+    // Boom forward line (top) & rear counterweight stub
+    ctx.strokeStyle = '#d9b566';
     ctx.lineWidth = 4;
     ctx.beginPath();
-    ctx.moveTo(rx, ry);
+    ctx.moveTo(rx, ry + rr * 0.38);
     ctx.lineTo(rx, ry - rr + 6);
     ctx.stroke();
 
-    // Directional planned whip chevron
-    ctx.fillStyle = charge >= 0.9 ? '#fff2b2' : charge >= 0.5 ? '#5cf2a4' : '#ffaa38';
-    ctx.font = 'bold 18px monospace';
-    ctx.fillText(whipSign > 0 ? '<<<' : '>>>', whipSign > 0 ? rx - 46 : rx + 12, ry - 26);
-
-    // Heli blip
+    // Heli target bearing blip
     const bx = rx + Math.sin(-heliRelYaw) * (rr * 0.72);
     const by = ry - Math.cos(-heliRelYaw) * (rr * 0.72);
-    const blink = Math.sin(timeSec * 14) > 0;
-    ctx.fillStyle = inRange ? (blink ? '#ff4430' : '#ffaa30') : '#ff6b4a';
+    const blink = Math.sin(timeSec * 10) > 0;
+    ctx.fillStyle = inRange ? (blink ? '#e84632' : '#e0922e') : '#d96b45';
     ctx.beginPath();
-    ctx.arc(bx, by, 7, 0, Math.PI * 2);
+    ctx.arc(bx, by, 6.5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Right: Hydraulic Overdrive torque bar with 50% KO & 90% OVR notches
-    ctx.fillStyle = '#ffd278';
-    ctx.font = 'bold 20px monospace';
-    ctx.fillText('HYDRAULIC OVERDRIVE', 206, 44);
+    // Right: Slew Momentum & Tip Speed industrial instrumentation
+    ctx.fillStyle = '#d9a441';
+    ctx.font = 'bold 19px monospace';
+    ctx.fillText('SLEW MOMENTUM // JIB TIP', 204, 42);
 
-    const barX = 206;
-    const barY = 58;
-    const barW = 276;
-    const barH = 38;
-    ctx.fillStyle = '#1b222c';
+    const barX = 204;
+    const barY = 56;
+    const barW = 280;
+    const barH = 36;
+    ctx.fillStyle = '#171c1f';
     ctx.fillRect(barX, barY, barW, barH);
 
-    // Subtle Overdrive zone highlight (90%..100%)
-    const ovrX = barX + Math.round(barW * 0.9);
-    ctx.fillStyle = 'rgba(255, 240, 160, 0.16)';
-    ctx.fillRect(ovrX, barY + 2, barX + barW - ovrX - 2, barH - 4);
+    // Subtle lethal mass zone shading
+    const lethalX = barX + Math.round(barW * lethalFrac);
+    ctx.fillStyle = 'rgba(104, 201, 130, 0.14)';
+    ctx.fillRect(lethalX, barY + 2, barX + barW - lethalX - 2, barH - 4);
 
-    const grad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
-    grad.addColorStop(0, '#ffae22');
-    grad.addColorStop(0.5, '#ff731c');
-    grad.addColorStop(0.88, '#ff3524');
-    grad.addColorStop(1, '#fff5c2');
-    ctx.fillStyle = grad;
-    ctx.fillRect(barX + 3, barY + 3, Math.max(0, (barW - 6) * charge), barH - 6);
+    // Momentum fill bar (grounded amber -> emerald when lethal -> burnt crimson at redline)
+    ctx.fillStyle = braking
+      ? '#c94332'
+      : momentumFrac >= 0.88
+        ? '#e8782c'
+        : isLethal
+          ? '#58c97a'
+          : '#c98e2b';
+    ctx.fillRect(barX + 3, barY + 3, Math.max(0, (barW - 6) * Math.min(1, momentumFrac)), barH - 6);
 
-    // 50% KO threshold vertical notch
-    const koX = barX + Math.round(barW * 0.5);
-    ctx.strokeStyle = '#ffffff';
+    // Lethal threshold vertical notch
+    ctx.strokeStyle = '#e8dec8';
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.moveTo(koX, barY - 3);
-    ctx.lineTo(koX, barY + barH + 3);
+    ctx.moveTo(lethalX, barY - 3);
+    ctx.lineTo(lethalX, barY + barH + 3);
     ctx.stroke();
 
-    ctx.strokeStyle = charge >= 0.9 ? '#fff2b0' : '#ff9d2e';
+    ctx.strokeStyle = braking ? '#d94836' : '#a87c32';
     ctx.lineWidth = 2;
     ctx.strokeRect(barX, barY, barW, barH);
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.fillStyle = 'rgba(232, 222, 200, 0.78)';
     ctx.font = 'bold 12px monospace';
-    ctx.fillText('KO 50%', koX - 20, barY + barH + 15);
-    ctx.fillStyle = '#ffe999';
-    ctx.fillText('OVR', ovrX - 4, barY + barH + 15);
+    ctx.fillText('LETHAL MASS', lethalX - 38, barY + barH + 15);
 
     // Status line
-    ctx.font = 'bold 22px monospace';
+    ctx.font = 'bold 21px monospace';
     if (!occupied) {
-      ctx.fillStyle = '#8fa0b6';
-      ctx.fillText('STANDBY // AWAITING OP', 206, 148);
-    } else if (charge >= 0.9) {
-      ctx.fillStyle = blink ? '#fff8d4' : '#ff4430';
-      ctx.fillText('OVERDRIVE MAX — SWAT!', 206, 148);
-    } else if (charge >= 0.5) {
-      ctx.fillStyle = '#5cf2a4';
-      ctx.fillText('KO ARMED — RELEASE!', 206, 148);
-    } else if (inRange) {
-      ctx.fillStyle = '#ffd066';
-      ctx.fillText('HOLD [LMB] PAST 50%!', 206, 148);
+      ctx.fillStyle = '#7e8c96';
+      ctx.fillText('STANDBY // SLEW LOCKED', 204, 146);
+    } else if (braking) {
+      ctx.fillStyle = '#e8523e';
+      ctx.fillText('SLEW BRAKE ENGAGED', 204, 146);
+    } else if (isLethal && inRange) {
+      ctx.fillStyle = '#68e292';
+      ctx.fillText('LETHAL MASS — INTERCEPT!', 204, 146);
+    } else if (fullThrottle) {
+      ctx.fillStyle = '#e89b38';
+      ctx.fillText('GOVERNOR BYPASS // FULL', 204, 146);
     } else {
-      ctx.fillStyle = '#ffb84d';
-      ctx.fillText('TRACKING HV-88...', 206, 148);
+      ctx.fillStyle = '#d9a441';
+      ctx.fillText('WIND UP ARC FOR IMPACT', 204, 146);
     }
 
-    ctx.fillStyle = 'rgba(255, 220, 140, 0.78)';
+    const dirTxt =
+      Math.abs(angularVelocity) < 0.08 ? 'IDLE' : angularVelocity > 0 ? 'CCW <<<' : '>>> CW';
+    ctx.fillStyle = 'rgba(222, 196, 138, 0.85)';
     ctx.font = 'bold 16px monospace';
-    ctx.fillText(
-      `TORQUE: ${Math.round(charge * 100)}%   ${whipSign > 0 ? '[SWAT LEFT]' : '[SWAT RIGHT]'}`,
-      206,
-      176
-    );
+    ctx.fillText(`TIP: ${String(Math.round(tipSpeedKmh)).padStart(3, ' ')} KM/H   [${dirTxt}]`, 204, 175);
 
     this.texture.needsUpdate = true;
   }

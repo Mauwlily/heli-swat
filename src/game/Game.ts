@@ -13,7 +13,7 @@ import { createDockyardTextures } from './Textures';
 import { TowerCrane } from './TowerCrane';
 import { DockyardWorld } from './World';
 import { CameraTrauma, expDecayFactor } from './feelMath';
-import { BossProgression } from './swatMath';
+import { BossProgression, computeImpactMomentumTransfer } from './swatMath';
 import type { GamePhase, RunStats, WaypointItem } from './types';
 
 export class IronRotorGame {
@@ -43,7 +43,14 @@ export class IronRotorGame {
   private hitstopTimer = 0;
   private hitstopJitter = 0;
   private crashPostTimer = 0;
-  private craneKeys = { left: false, right: false };
+  private craneKeys = {
+    left: false,
+    right: false,
+    throttleKey: false,
+    throttleMouse: false,
+    brakeKey: false,
+    brakeMouse: false,
+  };
 
   private stats: RunStats = {
     elapsedSeconds: 0,
@@ -138,9 +145,7 @@ export class IronRotorGame {
       if (!locked && this.isActiveGameplayPhase() && !this.isPaused) {
         this.isPaused = true;
         this.player.clearInputs();
-        this.craneKeys.left = false;
-        this.craneKeys.right = false;
-        this.crane.setSlewKeyInput(0);
+        this.clearCraneInputs();
         this.hud.showScreen('PAUSED');
       }
     });
@@ -150,7 +155,7 @@ export class IronRotorGame {
       if (this.phase === 'MOUNTED_LAUNCHER') {
         this.launchers.applyLookDelta(e.movementX, e.movementY);
       } else if (this.phase === 'CRANE_SWAT') {
-        this.crane.applyMouseSlew(e.movementX);
+        this.crane.applyCabLookDelta(e.movementX, e.movementY);
       } else if (this.isFootPhase()) {
         this.player.applyLookDelta(e.movementX, e.movementY);
       }
@@ -170,9 +175,11 @@ export class IronRotorGame {
         }
       } else if (this.phase === 'CRANE_SWAT') {
         if (e.button === 0) {
-          this.crane.setChargeHeld(true, this.heli.position);
+          this.craneKeys.throttleMouse = true;
+          this.syncCraneInputs();
         } else if (e.button === 2) {
-          this.crane.triggerReverseWhip(this.heli.position);
+          this.craneKeys.brakeMouse = true;
+          this.syncCraneInputs();
         }
       } else if (this.isFootPhase()) {
         this.player.setMouseButton(e.button, true);
@@ -180,8 +187,12 @@ export class IronRotorGame {
     });
 
     window.addEventListener('mouseup', (e) => {
-      if (this.phase === 'CRANE_SWAT' && e.button === 0) {
-        this.crane.setChargeHeld(false, this.heli.position);
+      if (e.button === 0) {
+        this.craneKeys.throttleMouse = false;
+        this.syncCraneInputs();
+      } else if (e.button === 2) {
+        this.craneKeys.brakeMouse = false;
+        this.syncCraneInputs();
       }
       this.player.setMouseButton(e.button, false);
     });
@@ -200,9 +211,12 @@ export class IronRotorGame {
       }
 
       if (this.phase === 'CRANE_SWAT') {
+        if (e.code === 'Space') e.preventDefault();
         if (e.code === 'KeyA' || e.code === 'ArrowLeft') this.craneKeys.left = true;
         if (e.code === 'KeyD' || e.code === 'ArrowRight') this.craneKeys.right = true;
-        this.syncCraneSlewKeys();
+        if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') this.craneKeys.throttleKey = true;
+        if (e.code === 'Space') this.craneKeys.brakeKey = true;
+        this.syncCraneInputs();
         return;
       }
 
@@ -212,7 +226,9 @@ export class IronRotorGame {
     window.addEventListener('keyup', (e) => {
       if (e.code === 'KeyA' || e.code === 'ArrowLeft') this.craneKeys.left = false;
       if (e.code === 'KeyD' || e.code === 'ArrowRight') this.craneKeys.right = false;
-      this.syncCraneSlewKeys();
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') this.craneKeys.throttleKey = false;
+      if (e.code === 'Space') this.craneKeys.brakeKey = false;
+      this.syncCraneInputs();
       this.player.setKey(e.code, false);
     });
 
@@ -224,9 +240,21 @@ export class IronRotorGame {
     document.getElementById('btn-resume')?.addEventListener('click', () => this.resumeGame());
   }
 
-  private syncCraneSlewKeys(): void {
+  private syncCraneInputs(): void {
     const dir = (this.craneKeys.left ? 1 : 0) - (this.craneKeys.right ? 1 : 0);
     this.crane.setSlewKeyInput(dir);
+    this.crane.setThrottleHeld(this.craneKeys.throttleKey || this.craneKeys.throttleMouse);
+    this.crane.setBrakeHeld(this.craneKeys.brakeKey || this.craneKeys.brakeMouse);
+  }
+
+  private clearCraneInputs(): void {
+    this.craneKeys.left = false;
+    this.craneKeys.right = false;
+    this.craneKeys.throttleKey = false;
+    this.craneKeys.throttleMouse = false;
+    this.craneKeys.brakeKey = false;
+    this.craneKeys.brakeMouse = false;
+    this.syncCraneInputs();
   }
 
   private isFootPhase(): boolean {
@@ -251,8 +279,7 @@ export class IronRotorGame {
     this.hitstopJitter = 0;
     this.cameraTrauma.reset();
     this.crashPostTimer = 0;
-    this.craneKeys.left = false;
-    this.craneKeys.right = false;
+    this.clearCraneInputs();
 
     this.stats = {
       elapsedSeconds: 0,
@@ -328,6 +355,7 @@ export class IronRotorGame {
 
     if (this.phase === 'CRANE_SWAT') {
       // Allow stepping back onto top deck if desired
+      this.clearCraneInputs();
       this.crane.exitCab();
       this.audio.playMechanicalLatch('dismount');
       this.player.position.copy(this.world.craneTopDeckPos);
@@ -367,11 +395,12 @@ export class IronRotorGame {
       ) {
         this.player.clearInputs();
         this.player.setWeaponVisible(false);
+        this.clearCraneInputs();
         this.crane.enterCab(this.heli.position);
         this.audio.playMechanicalLatch('cabEnter');
         this.cameraTrauma.addTrauma(0.2);
         this.phase = 'CRANE_SWAT';
-        this.hud.showAlert('HOLD [LMB] PAST 50% KO LINE — RELEASE TO SWAT!', true, 3.2);
+        this.hud.showAlert('SLEW [A/D] TO BUILD MOMENTUM — LEAD & SLAM THE GUNSHIP!', true, 3.6);
       }
     }
   }
@@ -573,7 +602,18 @@ export class IronRotorGame {
           () => {},
           () => {}
         );
-        this.crane.update(dt, this.elapsedTime, this.camera, this.heli.position, false, false, trauma);
+        this.crane.update(
+          dt,
+          this.elapsedTime,
+          this.camera,
+          this.heli.prevPosition,
+          this.heli.position,
+          this.heli.velocity,
+          false,
+          false,
+          trauma
+        );
+        this.enforceSolidCraneCollision(false);
         this.audio.updateRotor(120, false, false, this.elapsedTime);
       } else if (this.isActiveGameplayPhase()) {
         // 1. Update Player on foot
@@ -659,12 +699,14 @@ export class IronRotorGame {
           }
         );
 
-        // 4. Update Tower Crane (and check 3-tier Power Swat hit!)
+        // 4. Update Tower Crane (inertia-driven slewing + swept collision at ANY speed, even 0!)
         const swatHit = this.crane.update(
           dt,
           this.elapsedTime,
           this.camera,
+          this.heli.prevPosition,
           this.heli.position,
+          this.heli.velocity,
           this.phase === 'HELI_WONKY',
           this.phase === 'CRANE_SWAT' && !this.heli.isCrashing,
           trauma
@@ -681,39 +723,75 @@ export class IronRotorGame {
             swatHit.impulseDir.y,
             swatHit.impulseDir.z
           );
+          const sepNormal = new THREE.Vector3(
+            swatHit.separationNormal.x,
+            swatHit.separationNormal.y,
+            swatHit.separationNormal.z
+          );
+          const transfer = computeImpactMomentumTransfer(this.crane.angularVelocity, swatHit);
 
           if (swatHit.isKnockout) {
-            const isOverdrive = swatHit.isOverdrive;
-            this.stats.peakSwatKmh = Math.max(this.stats.peakSwatKmh, swatHit.impactSpeedKmh);
-            this.triggerHitstop(isOverdrive ? 0.11 : 0.085, isOverdrive ? 1.15 : 0.8);
-            this.cameraTrauma.setMinTrauma(1.0);
+            const isCrushing = swatHit.isCrushing;
+            this.stats.peakSwatKmh = Math.max(this.stats.peakSwatKmh, swatHit.closingSpeedKmh);
+            this.crane.applyImpactRecoil(transfer, true);
+            this.crane.startCoastAfterKnockout();
+            this.clearCraneInputs();
+            this.triggerHitstop(isCrushing ? 0.075 : 0.055, isCrushing ? 0.92 : 0.65);
+            this.cameraTrauma.setMinTrauma(isCrushing ? 1.0 : 0.92);
             this.cameraTrauma.addDirectionalKick(
-              impDir.x * 0.42,
-              0.14,
-              impDir.z * 0.42
+              impDir.x * 0.36,
+              -0.08,
+              impDir.z * 0.36
             );
-            this.hud.triggerImpactFlash(isOverdrive ? 1.0 : 0.92);
-            this.hud.triggerChromaticSlam(1.0);
-            this.crane.triggerImpactRecoil();
-            this.effects.spawnSwatImpact(hitPos, impDir, isOverdrive);
-            this.audio.playCraneSwat(isOverdrive ? 'overdrive' : 'knockout');
-            this.audio.updateCraneAudio(false, 0, 0);
-            this.heli.launchFromSwat(impDir, swatHit.impactSpeedMs, isOverdrive);
+            this.hud.triggerImpactFlash(isCrushing ? 0.44 : 0.32);
+            this.effects.spawnSwatImpact(hitPos, impDir, isCrushing);
+            this.audio.playCraneSwat(swatHit.tier);
+            this.heli.launchFromSwat(
+              impDir,
+              transfer.heliLaunchSpeedMs,
+              transfer.heliVerticalVelMs,
+              isCrushing
+            );
             this.phase = 'CRASH_CINEMATIC';
             this.hud.showAlert(
-              `${isOverdrive ? 'OVERDRIVE MEGA SWAT!' : 'MEGA SWAT!'} ${Math.round(swatHit.impactSpeedKmh)} KM/H IMPACT!`,
+              `${isCrushing ? 'CRUSHING IMPACT!' : 'SOLID IMPACT!'} ${Math.round(swatHit.closingSpeedKmh)} KM/H CLOSING!`,
               true,
               3.4
             );
           } else {
-            // Undercharged graze — NO time-slow, crisp cooldown so it never stutters!
-            this.crane.notifyGrazeHit();
-            this.cameraTrauma.setMinTrauma(0.5);
-            this.effects.spawnSparks(hitPos, 32, 0xffcc55, 18);
-            this.audio.playCraneSwat('graze');
-            this.heli.applyGrazeBounce(impDir, swatHit.impactSpeedMs);
-            this.hud.showAlert('UNDERCHARGED GRAZE — HOLD [LMB] PAST 50% KO LINE!', true, 2.2);
+            // Stationary or low-speed contact: hard solid separation + heavy scrape bounce!
+            const solid = this.crane.resolveSolidCollision(this.heli.prevPosition, this.heli.position);
+            if (solid.collided) {
+              this.heli.applySolidSeparation(
+                new THREE.Vector3(solid.resolvedCenter.x, solid.resolvedCenter.y, solid.resolvedCenter.z),
+                new THREE.Vector3(solid.normal.x, solid.normal.y, solid.normal.z)
+              );
+            }
+
+            if (this.crane.canPlayScrapeFx()) {
+              const isNearlyStill = Math.abs(this.crane.angularVelocity) < 0.35;
+              this.crane.applyImpactRecoil(transfer, false);
+              this.cameraTrauma.setMinTrauma(isNearlyStill ? 0.34 : 0.46);
+              this.effects.spawnDirectedSparks(hitPos, sepNormal, 1.0, 34, 0xffc85a, 16);
+              this.audio.playCraneSwat('scrape');
+              const shoveDir = sepNormal.clone().multiplyScalar(0.75).addScaledVector(impDir, 0.45).normalize();
+              this.heli.applyScrapeShove(shoveDir, transfer.heliLaunchSpeedMs, isNearlyStill);
+              this.hud.showAlert(
+                isNearlyStill
+                  ? 'HULL SCRAPE — SLEW [A/D] TO BUILD MOMENTUM ACROSS AN ARC!'
+                  : `GLANCING SCRAPE (${Math.round(swatHit.closingSpeedKmh)} KM/H) — BUILD MORE SWING MOMENTUM!`,
+                true,
+                2.4
+              );
+            }
           }
+        }
+
+        // Unconditional solid crane boom/counterweight/mast anti-clipping pass (every frame!)
+        if (!this.heli.isCrashing) {
+          this.enforceSolidCraneCollision(
+            this.phase === 'HELI_WONKY' || this.phase === 'CRANE_SWAT'
+          );
         }
 
         // 5. Crash Cinematic Camera Tracking -> Multi-stage destruction -> Victory
@@ -775,9 +853,8 @@ export class IronRotorGame {
           this.player.damageIndicatorTimer,
           this.player.lastDamageYawOffset,
           this.launchers.lockProgress,
-          this.crane.charge,
+          this.crane.getTelemetry(),
           this.crane.isHeliInStrikeRange(this.heli.position),
-          this.crane.getPlannedWhipSign(this.heli.position),
           this.camera,
           this.heli.position,
           this.buildWaypoints()
@@ -789,6 +866,33 @@ export class IronRotorGame {
 
     this.composer.render();
   };
+
+  private enforceSolidCraneCollision(playAudioFx: boolean): void {
+    const solid = this.crane.resolveSolidCollision(this.heli.prevPosition, this.heli.position);
+    if (!solid.collided) return;
+
+    const resolvedPos = new THREE.Vector3(
+      solid.resolvedCenter.x,
+      solid.resolvedCenter.y,
+      solid.resolvedCenter.z
+    );
+    const normal = new THREE.Vector3(solid.normal.x, solid.normal.y, solid.normal.z);
+    this.heli.applySolidSeparation(resolvedPos, normal);
+
+    if (this.crane.canPlayScrapeFx()) {
+      this.crane.consumeScrapeFxCooldown();
+      const contactPos = new THREE.Vector3(
+        solid.contactPoint.x,
+        solid.contactPoint.y,
+        solid.contactPoint.z
+      );
+      this.effects.spawnDirectedSparks(contactPos, normal, 0.95, 22, 0xffc85a, 13);
+      this.heli.applyScrapeShove(normal, 10.5, true);
+      if (playAudioFx) {
+        this.audio.playCraneSwat('scrape');
+      }
+    }
+  }
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
